@@ -1,0 +1,51 @@
+-- CenteredCamera.lua by VanillaEdge
+
+local car = script.Parent.Car.Value :: Model
+local camera = workspace.CurrentCamera
+
+local HEIGHT_OFFSET = 2.5
+
+local function GetCenter()
+	local centerF = Vector3.new()
+	local centerR = Vector3.new()
+	local countF = 0
+	local countR = 0
+	
+	for i, v in car.Wheels:GetChildren() do
+		if not v:IsA("BasePart") then continue end
+		if string.find(v.Name, "F") then
+			centerF = centerF + v.CFrame.Position
+			countF = countF + 1
+		else
+			centerR = centerR + v.CFrame.Position
+			countR = countR + 1
+		end
+	end
+	
+	centerF = centerF/countF
+	centerR = centerR/countR
+	
+	local center = CFrame.lookAt(centerR:Lerp(centerF, 0.5), centerF)
+	return center
+end
+
+local part = Instance.new("Part")
+part.Name = "CenteredCamera"
+part.CFrame = GetCenter() + Vector3.new(0, HEIGHT_OFFSET, 0)
+part.Size = Vector3.new(1, 1, 1)
+part.Transparency = 1
+part.Parent = car.Body
+
+local weld = Instance.new("WeldConstraint")
+weld.Part0 = part
+weld.Part1 = car.DriveSeat
+weld.Parent = part
+
+car.DriveSeat.ChildRemoved:Connect(function(child: Instance) 
+	if child.Name == "SeatWeld" and child:IsA("Weld") then
+		part:Destroy()
+		-- CameraSubject falls back to humanoid
+	end
+end)
+
+camera.CameraSubject = part
