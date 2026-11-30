@@ -1,0 +1,27 @@
+--  A-Chassis alternate exit script made by mrmcmuffinz123
+
+
+--SETTINGS
+local Keyboard_Exit = Enum.KeyCode.R
+local Controller_Exit = Enum.KeyCode.DPadUp
+
+
+
+--THE JUICY STUFF (ig don't edit beneath this unless u know what ur doing)
+local UIS = game:GetService("UserInputService")
+local H = game.Players.LocalPlayer.Character:WaitForChild("Humanoid")
+local dies = false
+
+H:GetPropertyChangedSignal("Jump"):Connect(function()
+	if dies == false then
+		H.Jump = true	
+	end
+end)
+
+UIS.InputBegan:Connect(function(i, focus)
+	if focus == true then return end
+	if i.KeyCode == Keyboard_Exit or i.KeyCode == Controller_Exit then
+		dies = true
+		H:ChangeState(Enum.HumanoidStateType.Jumping)
+	end
+end)
