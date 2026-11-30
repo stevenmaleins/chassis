@@ -1,0 +1,1112 @@
+--[[
+
+   ____ ___   ____ _____ __    ____ _____ __ __ ______ ____  _   __ ____
+  / __// _ \ /  _// ___// /   /  _// ___// // //_  __// __/ | | / // / /
+ / _/ / ___/_/ / / /__ / /__ _/ / / (_ // _  /  / /  _\ \   | |/ //_  _/
+/___//_/   /___/ \___//____//___/ \___//_//_/  /_/  /___/   |___/  /_/  
+                            by VG3O_J
+                 discord: https://discord.gg/Vk7uGNnX9M  
+                            
+]]--
+
+local F = {}
+
+-- variable declarations
+local TweenService = game:GetService("TweenService")
+local config = require(script.Parent:WaitForChild("Configuration"))
+local values = script.Parent.Values
+local car = script.Parent.Parent
+local lights = car.Body.Lights
+local popups = car.Misc:FindFirstChild("Popups")
+local trunk = car.Misc:FindFirstChild("TK")
+local doors = {}
+local door_FL, door_FR = car.Misc:FindFirstChild("FL"), car.Misc:FindFirstChild("FR")
+
+local incandescent_TI = TweenInfo.new(0.35, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, 0, false, 0)
+local LED_TI = TweenInfo.new(0.07, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, 0, false, 0)
+local selected_TI
+
+local isBraking = false 
+local isHighBeamActive = false 
+
+-- [ADDED] Setup for Auto-Cancel A-Chassis Values
+local chassisValues = nil
+local signalCancelId = 0
+local TURN_THRESHOLD = 0.05
+local CENTER_THRESHOLD = 0.06
+local VELOCITY_THRESHOLD = 1 -- Minimum stud/s speed required to allow auto-cancel
+
+for _, folder in ipairs(car:GetDescendants()) do
+	if folder:IsA("Folder") and folder.Name == "Values" and folder:FindFirstChild("SteerC") and folder:FindFirstChild("Velocity") then
+		chassisValues = folder
+		break
+	end
+end
+if not chassisValues then
+	warn("EpicLights: Could not find A-Chassis Values folder. Auto-Cancel will be disabled.")
+end
+
+for i, v in pairs(car.Misc:GetChildren()) do
+	if v.Name == "FL" or v.Name == "FR" or v.Name == "RL" or v.Name == "RR" then
+		table.insert(doors, v)
+	end
+end
+
+if config.LightType == "Incandescent" then
+	selected_TI = incandescent_TI
+elseif config.LightType == "LED" then
+	selected_TI = LED_TI	
+else
+	error("EPICLIGHTS V4 ERROR // Light type was not set to a recognized value!")	
+end
+
+local activeFlashRate = config.IndicatorFlashRate
+if config.SequentialIndicators and config.SequentialMode == "Filling" then
+	activeFlashRate = activeFlashRate + (config.SequentialFillHold or 0.15)
+end
+
+local function resetEmissive(v)
+	local sa = v:FindFirstChildOfClass("SurfaceAppearance")
+	if sa then sa.EmissiveStrength = 0 end
+	for _, sub in pairs(v:GetDescendants()) do
+		local subSa = sub:FindFirstChildOfClass("SurfaceAppearance")
+		if subSa then subSa.EmissiveStrength = 0 end
+	end
+end
+
+for i, v in pairs(lights.Headlights:GetDescendants()) do
+	if v.Name == "L" then
+		local spot = Instance.new("SpotLight", v)
+		spot.Angle = 180
+		spot.Name = "L"
+		spot.Brightness = 0
+		spot.Face = Enum.NormalId.Front
+		spot.Shadows = true
+
+		if v.Parent.Name == "Low" then
+			spot.Range = config.LowBeamRange
+		elseif v.Parent.Name == "High" then
+			spot.Range = config.HighBeamRange
+		elseif v.Parent.Name == "Running" then
+			spot.Range = config.RunningLightRange
+		end
+
+	elseif v.Name:match("^LN%d*$") or v.Name:match("^LNL%d*$") or v.Name:match("^LNR%d*$") or v.Name:match("^LNH%d*$") then
+		resetEmissive(v)
+	end
+end
+if config.PopupsEnabled then
+	for i, v in pairs(popups:GetDescendants()) do
+		if v.Name == "L" then
+			local spot = Instance.new("SpotLight", v)
+			spot.Angle = 180
+			spot.Name = "L"
+			spot.Brightness = 0
+			spot.Face = Enum.NormalId.Front
+			spot.Shadows = true
+			spot.Range = config.LowBeamRange
+		elseif v.Name:match("^LN%d*$") then
+			resetEmissive(v)
+		end
+	end
+end
+if #doors > 0 and config.DoorIndicators then
+	for i, v in pairs(doors) do
+		for i, v in pairs(v.Indicators:GetChildren()) do
+			if v.Name:match("^LN%d*$") then
+				resetEmissive(v)
+			end
+		end
+	end
+end 
+for i, v in pairs(lights.Rear:GetDescendants()) do
+	if v.Name == "L" then
+		local spot = Instance.new("SpotLight", v)
+		spot.Angle = 180
+		spot.Range = config.RearLightRange
+		spot.Name = "L"
+		spot.Brightness = 0
+		spot.Face = Enum.NormalId.Front
+		spot.Shadows = true
+		spot.Color = Color3.fromRGB(255, 0, 0)
+	elseif v.Name:match("^LN%d*$") then
+		resetEmissive(v)
+	end
+end
+for i, v in pairs(lights.Brake:GetDescendants()) do
+	if v.Name == "L" then
+		local spot = Instance.new("SpotLight", v)
+		spot.Angle = 180
+		spot.Range = config.BrakeLightRange
+		spot.Name = "L"
+		spot.Brightness = 0
+		spot.Face = Enum.NormalId.Front
+		spot.Shadows = true
+		spot.Color = Color3.fromRGB(255, 0, 0)
+	elseif v.Name:match("^LN%d*$") then
+		resetEmissive(v)
+	end
+end
+for i, v in pairs(lights.Fog:GetDescendants()) do
+	if v.Name == "L" then
+		local spot = Instance.new("SpotLight", v)
+		spot.Angle = 180
+		spot.Range = config.FogLightRange
+		spot.Name = "L"
+		spot.Brightness = 0
+		spot.Face = Enum.NormalId.Front
+		spot.Shadows = true
+	elseif v.Name:match("^LN%d*$") then
+		resetEmissive(v)
+	end
+end
+for i, v in pairs(lights.Reverse:GetDescendants()) do
+	if v.Name == "L" then
+		local spot = Instance.new("SpotLight", v)
+		spot.Angle = 180
+		spot.Range = config.ReverseLightRange
+		spot.Name = "L"
+		spot.Brightness = 0
+		spot.Face = Enum.NormalId.Front
+		spot.Shadows = true
+	elseif v.Name:match("^LN%d*$") then
+		resetEmissive(v)
+	end
+end
+if config.PlateLights then
+	for i, v in pairs(lights.Plate:GetDescendants()) do
+		if v.Name == "L" then
+			local sfc = Instance.new("SurfaceLight", v)
+			sfc.Name = "L"
+			sfc.Angle = 135
+			sfc.Brightness = 0
+			sfc.Range = 1
+			sfc.Face = Enum.NormalId.Front
+			sfc.Shadows = true
+		elseif v.Name:match("^LN%d*$") then
+			resetEmissive(v)
+		end
+	end
+end	
+if config.TrunkLights then
+	for i, v in pairs(trunk.Rear:GetDescendants()) do
+		if v.Name == "L" then
+			local spot = Instance.new("SpotLight", v)
+			spot.Angle = 180
+			spot.Range = config.RearLightRange
+			spot.Name = "L"
+			spot.Brightness = 0
+			spot.Face = Enum.NormalId.Front
+			spot.Shadows = true
+			spot.Color = Color3.fromRGB(255, 0, 0)
+		elseif v.Name:match("^LN%d*$") then
+			resetEmissive(v)
+		end
+	end
+	for i, v in pairs(trunk.Brake:GetDescendants()) do
+		if v.Name == "L" then
+			local spot = Instance.new("SpotLight", v)
+			spot.Angle = 180
+			spot.Range = config.BrakeLightRange
+			spot.Name = "L"
+			spot.Brightness = 0
+			spot.Face = Enum.NormalId.Front
+			spot.Shadows = true
+			spot.Color = Color3.fromRGB(255, 0, 0)
+		elseif v.Name:match("^LN%d*$") then
+			resetEmissive(v)
+		end
+	end
+	for i, v in pairs(trunk.Reverse:GetDescendants()) do
+		if v.Name == "L" then
+			local spot = Instance.new("SpotLight", v)
+			spot.Angle = 180
+			spot.Range = config.ReverseLightRange
+			spot.Name = "L"
+			spot.Brightness = 0
+			spot.Face = Enum.NormalId.Front
+			spot.Shadows = true
+		elseif v.Name:match("^LN%d*$") then
+			resetEmissive(v)
+		end
+	end
+	for i, v in pairs(trunk.Indicators:GetDescendants()) do
+		if v.Name == "L" then
+			local sfc = Instance.new("SpotLight", v)
+			sfc.Name = "L"
+			sfc.Brightness = 0
+			sfc.Range = config.IndicatorLightRange
+			sfc.Face = Enum.NormalId.Front
+			sfc.Angle = 180
+			sfc.Shadows = true	
+			sfc.Color = config.IndicatorColor
+		elseif v.Name:match("^LN%d*$") then
+			resetEmissive(v)
+		end
+	end
+end
+if config.InteriorLights then
+	for i, v in pairs(lights.Interior:GetDescendants()) do
+		if v.Name == "L" then
+			local light 
+			if v.Parent.Name == "Center" then
+				light = Instance.new("PointLight", v)
+			elseif v.Parent.Name == "Front" then
+				light = Instance.new("SpotLight", v)
+				light.Angle = 135
+				light.Face = Enum.NormalId.Front
+			end
+			light.Range = 9
+			light.Name = "L"
+			light.Brightness = 0
+			light.Shadows = true
+		elseif v.Name:match("^LN%d*$") then
+			resetEmissive(v)
+		end	
+	end
+end
+for i, v in pairs(lights.Indicators:GetDescendants()) do
+	if v.Name == "L" then
+		local sfc = Instance.new("SpotLight", v)
+		sfc.Name = "L"
+		sfc.Brightness = 0
+		sfc.Range = config.IndicatorLightRange
+		sfc.Face = Enum.NormalId.Front
+		sfc.Angle = 180
+		sfc.Shadows = true
+		sfc.Color = config.IndicatorColor
+	elseif v.Name:match("^LN%d*$") then
+		resetEmissive(v)
+	end
+end
+if config.IlluminatedReflectors then
+	for i, v in pairs(lights.Reflectors:GetDescendants()) do
+		if v.Name:match("^LN%d*$") then 
+			resetEmissive(v)
+		end
+	end
+end
+print("EpicLights V4 // Handler setup completed")
+
+function doTween(i, ti, pt)
+	TweenService:Create(i, ti, pt):Play()
+end
+
+local function getEmissiveMax(v)
+	if v:IsDescendantOf(lights.Indicators) then
+		local lInd = lights.Indicators:FindFirstChild("LeftInd")
+		local rInd = lights.Indicators:FindFirstChild("RightInd")
+		if lInd and rInd then
+			if (lInd:FindFirstChild("Front") and v:IsDescendantOf(lInd.Front)) or (rInd:FindFirstChild("Front") and v:IsDescendantOf(rInd.Front)) then return config.FrontIndicatorEmissive end
+			if (lInd:FindFirstChild("Side") and v:IsDescendantOf(lInd.Side)) or (rInd:FindFirstChild("Side") and v:IsDescendantOf(rInd.Side)) then return config.SideIndicatorEmissive end
+			if (lInd:FindFirstChild("Rear") and v:IsDescendantOf(lInd.Rear)) or (rInd:FindFirstChild("Rear") and v:IsDescendantOf(rInd.Rear)) then return config.RearIndicatorEmissive end
+		end
+		return config.FrontIndicatorEmissive
+	end
+
+	if trunk and trunk:FindFirstChild("Indicators") and v:IsDescendantOf(trunk.Indicators) then return config.RearIndicatorEmissive end
+	for _, door in pairs(doors) do
+		if v:IsDescendantOf(door) then return config.SideIndicatorEmissive end
+	end
+
+	if lights.Headlights:FindFirstChild("Running") and v:IsDescendantOf(lights.Headlights.Running) then return config.RunningLightEmissive end
+
+	if lights.Headlights:FindFirstChild("Low") and v:IsDescendantOf(lights.Headlights.Low) then 
+		if config.DualFunctionLowBeam and v.Name:match("^LNH%d*$") and isHighBeamActive then
+			return config.DualFunctionLowBeamEmissive
+		end
+		return config.LowBeamEmissive 
+	end
+
+	if lights.Headlights:FindFirstChild("High") and v:IsDescendantOf(lights.Headlights.High) then return config.HighBeamEmissive end
+	if v:IsDescendantOf(lights.Headlights) or (popups and v:IsDescendantOf(popups)) then return config.LowBeamEmissive end
+
+	if lights:FindFirstChild("Rear") and v:IsDescendantOf(lights.Rear) or (trunk and trunk:FindFirstChild("Rear") and v:IsDescendantOf(trunk.Rear)) then 
+		if isBraking and config.DualFunctionRearBrake then return config.DualFunctionRearBrakeEmissive end
+		return config.RearLightEmissive 
+	end
+
+	if lights:FindFirstChild("Brake") and v:IsDescendantOf(lights.Brake) or (trunk and trunk:FindFirstChild("Brake") and v:IsDescendantOf(trunk.Brake)) then return config.BrakeLightEmissive end
+	if lights:FindFirstChild("Fog") and v:IsDescendantOf(lights.Fog) then return config.FogLightEmissive end
+	if lights:FindFirstChild("Reverse") and v:IsDescendantOf(lights.Reverse) or (trunk and trunk:FindFirstChild("Reverse") and v:IsDescendantOf(trunk.Reverse)) then return config.ReverseLightEmissive end
+	if lights:FindFirstChild("Plate") and v:IsDescendantOf(lights.Plate) then return config.PlateLightEmissive end
+	if lights:FindFirstChild("Reflectors") and v:IsDescendantOf(lights.Reflectors) then return config.ReflectorEmissive end
+	if lights:FindFirstChild("Interior") and v:IsDescendantOf(lights.Interior) then return config.InteriorLightEmissive end
+
+	return 50 
+end
+
+function updatelights(model: Model, tp: number, br: number?, rng: number?)
+	br = br or 0
+	for i, v in pairs(model:GetDescendants()) do
+		if v.Name == "L" and v:IsA("Light") then
+			doTween(v, selected_TI, {Brightness = br})
+			if rng ~= nil then
+				v.Range = rng
+			end
+		elseif v.Name:match("^LN%d*$") or v.Name:match("^LNH%d*$") then
+			local isNum = v.Name:match("^LN(%d+)$")
+			local isInd = false
+			if v:IsDescendantOf(lights.Indicators) or (trunk and trunk:FindFirstChild("Indicators") and v:IsDescendantOf(trunk.Indicators)) then
+				isInd = true
+			else
+				for _, door in pairs(doors) do
+					if v:IsDescendantOf(door) then isInd = true break end
+				end
+			end
+
+			if config.SequentialIndicators and isNum and isInd then
+				continue
+			end
+
+			local targetEmissive = (1 - tp) * getEmissiveMax(v)
+			local sa = v:FindFirstChildOfClass("SurfaceAppearance")
+			if sa then
+				doTween(sa, selected_TI, {EmissiveStrength = targetEmissive})
+			end
+			for _, sub in pairs(v:GetDescendants()) do
+				local subSa = sub:FindFirstChildOfClass("SurfaceAppearance")
+				if subSa then
+					doTween(subSa, selected_TI, {EmissiveStrength = targetEmissive})
+				end
+			end
+		elseif v.Name == "LN_B" then
+			doTween(v.Beam.BeamTransparency, selected_TI, {Value = tp+.48})
+		end
+	end
+end
+
+function sequentialsequence(model: Model, val: boolean)
+	local seqParts = {}
+	local lightInstances = {}
+
+	for _, v in pairs(model:GetDescendants()) do
+		local numStr = v.Name:match("^LN(%d+)$")
+		if numStr then
+			table.insert(seqParts, {part = v, index = tonumber(numStr)})
+		elseif v.Name == "L" and v:IsA("Light") then
+			table.insert(lightInstances, v)
+		end
+	end
+
+	if #seqParts == 0 then return end
+	table.sort(seqParts, function(a, b) return a.index < b.index end)
+
+	local N = #seqParts
+	local T = config.IndicatorFlashRate
+
+	if val then
+		if config.SequentialMode == "Filling" then
+			local stepTime = T / N
+			local fadeTime = stepTime * 1.25
+
+			for i, data in ipairs(seqParts) do
+				local v = data.part
+				local targetEmissive = getEmissiveMax(v)
+				local delayTime = (i - 1) * stepTime
+				local currentBright = (i / N) * config.IndicatorLightBrightness 
+
+				task.delay(delayTime, function()
+					local sa = v:FindFirstChildOfClass("SurfaceAppearance")
+					if sa then doTween(sa, TweenInfo.new(fadeTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {EmissiveStrength = targetEmissive}) end
+					for _, sub in pairs(v:GetDescendants()) do
+						local subSa = sub:FindFirstChildOfClass("SurfaceAppearance")
+						if subSa then doTween(subSa, TweenInfo.new(fadeTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {EmissiveStrength = targetEmissive}) end
+					end
+
+					for _, lt in ipairs(lightInstances) do
+						doTween(lt, TweenInfo.new(fadeTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Brightness = currentBright})
+					end
+				end)
+			end
+
+		elseif config.SequentialMode == "Moving" then
+			local P = (2 * T) / (N + 3)
+			for i, data in ipairs(seqParts) do
+				local v = data.part
+				local targetEmissive = getEmissiveMax(v)
+				local delayTime = (i - 1) * (P / 2)
+				local pulseBright = config.IndicatorLightBrightness
+
+				task.delay(delayTime, function()
+					local sa = v:FindFirstChildOfClass("SurfaceAppearance")
+					if sa then doTween(sa, TweenInfo.new(P, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {EmissiveStrength = targetEmissive}) end
+					for _, sub in pairs(v:GetDescendants()) do
+						local subSa = sub:FindFirstChildOfClass("SurfaceAppearance")
+						if subSa then doTween(subSa, TweenInfo.new(P, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {EmissiveStrength = targetEmissive}) end
+					end
+					for _, lt in ipairs(lightInstances) do
+						doTween(lt, TweenInfo.new(P, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {Brightness = pulseBright})
+					end
+
+					task.delay(P, function()
+						if sa then doTween(sa, TweenInfo.new(P, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {EmissiveStrength = 0}) end
+						for _, sub in pairs(v:GetDescendants()) do
+							local subSa = sub:FindFirstChildOfClass("SurfaceAppearance")
+							if subSa then doTween(subSa, TweenInfo.new(P, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {EmissiveStrength = 0}) end
+						end
+						for _, lt in ipairs(lightInstances) do
+							doTween(lt, TweenInfo.new(P, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {Brightness = 0})
+						end
+					end)
+				end)
+			end
+		end
+	else
+		for _, data in ipairs(seqParts) do
+			local v = data.part
+			local sa = v:FindFirstChildOfClass("SurfaceAppearance")
+			local offTime = 0.07
+			if sa then doTween(sa, TweenInfo.new(offTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {EmissiveStrength = 0}) end
+			for _, sub in pairs(v:GetDescendants()) do
+				local subSa = sub:FindFirstChildOfClass("SurfaceAppearance")
+				if subSa then doTween(subSa, TweenInfo.new(offTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {EmissiveStrength = 0}) end
+			end
+		end
+		for _, lt in ipairs(lightInstances) do
+			doTween(lt, TweenInfo.new(0.07, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Brightness = 0})
+		end
+	end	
+end
+
+function indicatorIllum(transparency)
+	updatelights(lights.Indicators.LeftInd.Front, transparency)
+	updatelights(lights.Indicators.LeftInd.Side, transparency)
+	updatelights(lights.Indicators.RightInd.Front, transparency)
+	updatelights(lights.Indicators.RightInd.Side, transparency)
+end
+
+local otp = 1
+local iotp = 1
+
+local checks = {
+	["TrunkLights"] = {
+		val = config.TrunkLights,
+		callback = function(t, tp, b, s)
+			if s ~= nil then updatelights(trunk[t][s], tp, b) else updatelights(trunk[t], tp, b) end
+		end
+	},
+	["Reflectors"] = {
+		val = config.IlluminatedReflectors,
+		callback = function(tp) iotp = tp indicatorIllum(tp) updatelights(lights.Reflectors, tp) end
+	},
+	["PlateLights"] = {
+		val = config.PlateLights,
+		callback = function(t, tp, b) updatelights(lights.Plate, tp, b) end
+	},
+	["Popups"] = {
+		val = config.PopupsEnabled,
+		callback = function(t, tp, b, rng) updatelights(popups.Parts.Headlights, tp, b, rng) end
+	},
+	["DoorIndicators"] = {
+		val = config.DoorIndicators,
+		callback = function(t, tp, b) updatelights(t.Indicators, tp, b) end
+	},
+	["SequentialIndicators"] = {
+		val = config.SequentialIndicators,
+		callback = function(t, bool) task.spawn(sequentialsequence, t, bool) end
+	}
+}
+
+function doCheck(ct, t, tp, b, tp2)
+	pcall(function()
+		if not checks[ct].val then return end
+		checks[ct].callback(t, tp, b, tp2)	
+	end)
+end
+
+local ts = game:GetService("TweenService")
+local leftRunningState = false
+local rightRunningState = false
+local drlIndicatorColor = config.DRLIndicatorColor
+
+local drlParts = {Left = {}, Right = {}}
+local drlAffected = {Left = {}, Right = {}} 
+local drlBaseTint = {} 
+local drlIndicatorMode = {Left = false, Right = false} 
+local drlToken = {Left = 0, Right = 0} 
+
+if config.DRLIndicators and lights.Headlights:FindFirstChild("Running") then
+	for _, v in pairs(lights.Headlights.Running:GetDescendants()) do
+		if v.Name:match("^LNL%d*$") then table.insert(drlParts.Left, v) end
+		if v.Name:match("^LNR%d*$") then table.insert(drlParts.Right, v) end
+	end
+
+	for side, sideParts in pairs(drlParts) do
+		for _, v in pairs(sideParts) do
+			local allParts = {v}
+			for _, sub in pairs(v:GetDescendants()) do table.insert(allParts, sub) end
+			for _, part in pairs(allParts) do
+				local sa = part:FindFirstChildOfClass("SurfaceAppearance")
+				if sa then
+					table.insert(drlAffected[side], sa)
+					if drlBaseTint[sa] == nil then drlBaseTint[sa] = sa.EmissiveTint end
+				elseif part:IsA("BasePart") and (part.Name:match("^LNL%d*$") or part.Name:match("^LNR%d*$")) then
+					table.insert(drlAffected[side], part)
+					if drlBaseTint[part] == nil then drlBaseTint[part] = part.Color end
+				elseif part:IsA("Light") and part.Name == "L" then
+					table.insert(drlAffected[side], part)
+					if drlBaseTint[part] == nil then drlBaseTint[part] = part.Color end
+				end
+			end
+		end
+	end
+end
+
+local function getSAs(parent)
+	local sas = {}
+	local sa = parent:FindFirstChildOfClass("SurfaceAppearance")
+	if sa then table.insert(sas, sa) end
+	for _, sub in pairs(parent:GetDescendants()) do
+		local subSa = sub:FindFirstChildOfClass("SurfaceAppearance")
+		if subSa then table.insert(sas, subSa) end
+	end
+	return sas
+end
+
+local function drlIndicatorEngage(side)
+	if not (config.DRLIndicators and drlIndicatorColor) then return end
+	drlIndicatorMode[side] = true
+	drlToken[side] += 1
+	local affected = drlAffected[side]
+
+	for _, obj in pairs(affected) do
+		if obj:IsA("SurfaceAppearance") then
+			obj.EmissiveStrength = 0
+			obj.EmissiveTint = drlIndicatorColor
+		elseif obj:IsA("BasePart") then
+			obj.Color = drlIndicatorColor
+		elseif obj:IsA("Light") then
+			obj.Color = drlIndicatorColor
+			obj.Brightness = 0
+		end
+	end
+end
+
+local function drlIndicatorBlink(side, on)
+	if not (config.DRLIndicators and drlIndicatorMode[side]) then return end
+
+	local prefix = side == "Left" and "^LNL(%d+)$" or "^LNR(%d+)$"
+	local exactUnseq = side == "Left" and "LNL" or "LNR"
+	local seqParts = {}
+	local unseqParts = {}
+
+	for _, v in pairs(drlParts[side]) do
+		local numStr = v.Name:match(prefix)
+		if numStr then
+			table.insert(seqParts, {part = v, index = tonumber(numStr)})
+		elseif v.Name == exactUnseq then
+			table.insert(unseqParts, v)
+		end
+	end
+
+	local sideLights = {}
+	for _, obj in pairs(drlAffected[side]) do
+		if obj:IsA("Light") then table.insert(sideLights, obj) end
+	end
+
+	if on then
+		if config.SequentialIndicators and #seqParts > 0 then
+			table.sort(seqParts, function(a, b) return a.index < b.index end)
+			local N = #seqParts
+			local T = config.IndicatorFlashRate
+
+			if config.SequentialMode == "Filling" then
+				local stepTime = T / N
+				local fadeTime = stepTime * 1.25
+				for i, data in ipairs(seqParts) do
+					local delayTime = (i - 1) * stepTime
+					local currentBright = (i / N) * config.IndicatorLightBrightness 
+
+					task.delay(delayTime, function()
+						if not drlIndicatorMode[side] then return end 
+						for _, sa in ipairs(getSAs(data.part)) do
+							ts:Create(sa, TweenInfo.new(fadeTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {EmissiveStrength = config.DRLIndicatorEmissive}):Play()
+						end
+						for _, lt in ipairs(sideLights) do
+							ts:Create(lt, TweenInfo.new(fadeTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Brightness = currentBright}):Play()
+						end
+					end)
+				end
+			elseif config.SequentialMode == "Moving" then
+				local waveP = (2 * T) / (N + 3)
+				for i, data in ipairs(seqParts) do
+					local delayTime = (i - 1) * (waveP / 2)
+					task.delay(delayTime, function()
+						if not drlIndicatorMode[side] then return end
+						for _, sa in ipairs(getSAs(data.part)) do
+							ts:Create(sa, TweenInfo.new(waveP, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {EmissiveStrength = config.DRLIndicatorEmissive}):Play()
+						end
+						for _, lt in ipairs(sideLights) do
+							ts:Create(lt, TweenInfo.new(waveP, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {Brightness = config.IndicatorLightBrightness}):Play()
+						end
+
+						task.delay(waveP, function()
+							if not drlIndicatorMode[side] then return end
+							for _, sa in ipairs(getSAs(data.part)) do
+								ts:Create(sa, TweenInfo.new(waveP, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {EmissiveStrength = 0}):Play()
+							end
+							for _, lt in ipairs(sideLights) do
+								ts:Create(lt, TweenInfo.new(waveP, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {Brightness = 0}):Play()
+							end
+						end)
+					end)
+				end
+			end
+			for _, v in pairs(unseqParts) do
+				for _, sa in ipairs(getSAs(v)) do
+					ts:Create(sa, selected_TI, {EmissiveStrength = config.DRLIndicatorEmissive}):Play()
+				end
+				for _, lt in ipairs(sideLights) do
+					ts:Create(lt, selected_TI, {Brightness = config.IndicatorLightBrightness}):Play()
+				end
+			end
+		else
+			for _, v in pairs(drlParts[side]) do
+				for _, sa in ipairs(getSAs(v)) do
+					ts:Create(sa, selected_TI, {EmissiveStrength = config.DRLIndicatorEmissive}):Play()
+				end
+			end
+			for _, lt in ipairs(sideLights) do
+				ts:Create(lt, selected_TI, {Brightness = config.IndicatorLightBrightness}):Play()
+			end
+		end
+	else
+		for _, v in pairs(drlParts[side]) do
+			for _, sa in ipairs(getSAs(v)) do
+				ts:Create(sa, TweenInfo.new(0.07, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {EmissiveStrength = 0}):Play()
+			end
+		end
+		for _, lt in ipairs(sideLights) do
+			ts:Create(lt, TweenInfo.new(0.07, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Brightness = 0}):Play()
+		end
+	end
+end
+
+local function drlIndicatorDisengage(side)
+	if not (config.DRLIndicators and drlIndicatorMode[side]) then return end
+	drlIndicatorMode[side] = false
+	drlToken[side] += 1
+
+	local affected = drlAffected[side]
+	for _, obj in pairs(affected) do
+		if obj:IsA("SurfaceAppearance") then
+			obj.EmissiveTint = drlBaseTint[obj] or obj.EmissiveTint
+		elseif obj:IsA("BasePart") then
+			obj.Color = drlBaseTint[obj] or obj.Color
+		elseif obj:IsA("Light") then
+			obj.Color = drlBaseTint[obj] or obj.Color
+		end
+	end
+
+	if side == "Left" then F.LRunning(leftRunningState) else F.RRunning(rightRunningState) end
+end
+
+local function setRunningEmissive(part, target, isTween)
+	local sa = part:FindFirstChildOfClass("SurfaceAppearance")
+	if sa then
+		local tweenTime = isTween and 0.35 or 0.07 
+		ts:Create(sa, TweenInfo.new(tweenTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {EmissiveStrength = target}):Play()
+	end
+end
+
+F.LRunning = function(val)
+	if val ~= nil then
+		leftRunningState = val
+	end
+
+	if drlIndicatorMode.Left then return end
+
+	local isTween = (config.RunningLightType == "Incandescent")
+	local runningFolder = lights.Headlights:FindFirstChild("Running")
+
+	if runningFolder then
+		for _, v in pairs(runningFolder:GetDescendants()) do
+			if v.Name:match("^LNL%d*$") then
+				local maxEmissive = getEmissiveMax(v)
+				local target = leftRunningState
+					and (isTween and (0.9 * maxEmissive) or maxEmissive)
+					or 0
+
+				setRunningEmissive(v, target, isTween)
+
+				for _, sub in pairs(v:GetDescendants()) do
+					setRunningEmissive(sub, target, isTween)
+				end
+			end
+		end
+	end
+end
+
+F.RRunning = function(val)
+	if val ~= nil then
+		rightRunningState = val
+	end
+
+	if drlIndicatorMode.Right then return end
+
+	local isTween = (config.RunningLightType == "Incandescent")
+	local runningFolder = lights.Headlights:FindFirstChild("Running")
+
+	if runningFolder then
+		for _, v in pairs(runningFolder:GetDescendants()) do
+			if v.Name:match("^LNR%d*$") then
+				local maxEmissive = getEmissiveMax(v)
+				local target = rightRunningState
+					and (isTween and (0.9 * maxEmissive) or maxEmissive)
+					or 0
+
+				setRunningEmissive(v, target, isTween)
+
+				for _, sub in pairs(v:GetDescendants()) do
+					setRunningEmissive(sub, target, isTween)
+				end
+			end
+		end
+	end
+end
+
+F.Lights = function(val, runningval)
+	values.Lights.Value = val or values.Lights.Value
+
+	if values.Lights.Value == 2 then
+		isHighBeamActive = true
+	else
+		isHighBeamActive = false
+	end
+
+	if runningval ~= nil then
+		values.Running.Value = runningval
+
+		F.LRunning(values.Running.Value)
+		F.RRunning(values.Running.Value)
+
+		if config.RunningHeadlight then
+			if values.Running.Value then
+				otp = 0.27
+				if config.IlluminatedReflectors then iotp = 0.27 end
+			else
+				otp = 1
+				iotp = 1
+			end
+		else
+			if values.Running.Value then
+				updatelights(lights.Headlights.Running, 0, config.RunningLightBrightness)
+				if config.IlluminatedReflectors then iotp = 0.27 end
+			else
+				updatelights(lights.Headlights.Running, 1, config.RunningLightBrightness)
+				if config.IlluminatedReflectors then iotp = 1 end
+			end
+		end
+	end
+
+	if values.Lights.Value == 0 then
+		if values.Running.Value and config.IlluminatedReflectors then
+			iotp = 0.27
+		else
+			iotp = 1
+		end
+
+		-- Rear DRLs: illuminate LN meshes only, never physical L lights.
+		local rearTarget = (config.RearDRLs and values.Running.Value) and 0.2 or 1
+
+		doCheck("Reflectors", iotp)
+		doCheck("PlateLights", nil, 1, 0)
+		doCheck("Popups", nil, otp, 0, config.LowBeamRange)
+		doCheck("TrunkLights", "Rear", rearTarget, 0)
+
+		updatelights(lights.Headlights.Low, otp, 0, config.LowBeamRange)
+		updatelights(lights.Headlights.High, 1, 0, config.HighBeamRange)
+
+		-- Brightness 0 keeps physical L lights off.
+		-- rearTarget still controls LN emissive meshes.
+		updatelights(lights.Rear, rearTarget, 0)
+
+	elseif values.Lights.Value == 1 then
+		doCheck("Reflectors", 0.27)
+		doCheck("PlateLights", nil, 0.02, 1)
+		doCheck("Popups", nil, 0.2, config.LowBeamBrightness, config.LowBeamRange)
+		doCheck("TrunkLights", "Rear", 0.2, config.RearLightBrightness)
+
+		updatelights(lights.Headlights.Low, 0.2, config.LowBeamBrightness, config.LowBeamRange)
+		updatelights(lights.Headlights.High, 1, 0, config.HighBeamRange)
+		updatelights(lights.Rear, 0.2, config.RearLightBrightness)
+
+	elseif values.Lights.Value == 2 then
+		doCheck("Popups", nil, 0.02, config.HighBeamBrightness, config.HighBeamRange)
+
+		updatelights(lights.Headlights.Low, 0.02, config.HighBeamBrightness, config.HighBeamRange)
+		updatelights(lights.Headlights.High, 0.02, config.HighBeamBrightness, config.HighBeamRange)
+	end
+end
+
+F.Flash = function(val)
+	if values.Lights.Value ~= 2 then
+		isHighBeamActive = val
+
+		if val then
+			doCheck("Popups", nil, 0.02, config.HighBeamBrightness, config.HighBeamRange)
+
+			updatelights(lights.Headlights.Low, 0.02, config.HighBeamBrightness, config.HighBeamRange)
+			updatelights(lights.Headlights.High, 0.02, config.HighBeamBrightness, config.HighBeamRange)
+		else
+			F.Lights()
+		end
+	end
+end
+
+F.Fogs = function(val, override)
+	values.Fogs.Value = val
+	if values.Fogs.Value and values.Lights.Value > 0 and not override then
+		updatelights(lights.Fog, 0.02, config.FogLightBrightness) 
+	elseif not values.Fogs.Value or override then
+		updatelights(lights.Fog, 1, 0)
+	end
+end
+
+F.Brake = function(val)
+	isBraking = val
+	if val then
+		doCheck("TrunkLights", "Brake", 0.02, config.BrakeLightBrightness)
+		updatelights(lights.Brake, 0.02, config.BrakeLightBrightness)
+
+		if config.DualFunctionRearBrake then
+			updatelights(lights.Rear, 0.02, config.DualFunctionRearBrakeBrightness)
+			doCheck("TrunkLights", "Rear", 0.02, config.DualFunctionRearBrakeBrightness)
+		end
+	else
+		doCheck("TrunkLights", "Brake", 1, 0)
+		updatelights(lights.Brake, 1, 0)
+
+		if config.DualFunctionRearBrake then
+			local isRunning = values.Running.Value
+			local lState = values.Lights.Value
+			local rearTarget = (config.RearDRLs and isRunning) and 0.2 or (lState > 0 and 0.2 or 1)
+			local rearBright = ((config.RearDRLs and isRunning) or lState > 0) and config.RearLightBrightness or 0
+
+			updatelights(lights.Rear, rearTarget, rearBright)
+			doCheck("TrunkLights", "Rear", rearTarget, rearBright)
+		end
+	end
+end
+
+F.Reverse = function(val)
+	if val then
+		doCheck("TrunkLights", "Reverse", 0.02, config.ReverseLightBrightness)
+		updatelights(lights.Reverse, 0.02, config.ReverseLightBrightness)
+	else
+		doCheck("TrunkLights", "Reverse", 1, 0)
+		updatelights(lights.Reverse, 1, 0)
+	end
+end
+
+-- [ADDED] Auto-Cancel Logic
+local function armAutoCancel(signalName)
+	if not chassisValues then return end
+
+	signalCancelId += 1
+	local thisCancelId = signalCancelId
+
+	task.spawn(function()
+		local hasTurned = false
+
+		while values.Indicators[signalName].Value and not values.Indicators.Hazard.Value and signalCancelId == thisCancelId do
+			local currentSteer = chassisValues.SteerC.Value
+			local targetSteer = chassisValues.SteerT.Value
+			local currentVelocity = chassisValues.Velocity.Value.Magnitude
+
+			-- Check if the driver turned the wheel
+			if math.abs(currentSteer) >= TURN_THRESHOLD or math.abs(targetSteer) >= TURN_THRESHOLD then
+				hasTurned = true
+			end
+
+			-- Check if wheel has returned to center AND the car is actively moving
+			if hasTurned and math.abs(currentSteer) <= CENTER_THRESHOLD and math.abs(targetSteer) <= CENTER_THRESHOLD then
+				if currentVelocity >= VELOCITY_THRESHOLD then
+					F.Signal(signalName, false)
+					return
+				end
+			end
+
+			task.wait(0.05)
+		end
+	end)
+end
+
+F.Signal = function(type, val)
+	signalCancelId += 1 -- Instantly stops any previously running auto-cancel loop
+
+	for i, v in pairs(values.Indicators:GetChildren()) do
+		if v.Name == type then 
+			v.Value = val 
+		else 
+			v.Value = false 
+		end
+	end
+
+	-- Arm the auto cancel if the blinker was just turned on
+	if val and (type == "Left" or type == "Right") then
+		armAutoCancel(type)
+	end
+end
+
+F.Popups = function(val)
+	values.Popups.Value = val
+	if config.PopupHingeType == "Single" and config.PopupsEnabled then
+		local motor = popups.Hinge.Motor
+		if values.Popups.Value then motor.DesiredAngle = config.PopupHingeAngle else motor.DesiredAngle = 0 end
+	elseif config.PopupHingeType == "Dual" and config.PopupsEnabled then
+		local motor1 = popups.Hinge1.Motor
+		local motor2 = popups.Hinge2.Motor
+		if values.Popups.Value then
+			motor1.DesiredAngle = config.PopupHingeAngle
+			motor2.DesiredAngle = config.PopupHingeAngle
+		else
+			motor1.DesiredAngle = 0
+			motor2.DesiredAngle = 0
+		end
+	end
+end
+
+task.spawn(function()
+	while task.wait() do
+		if values.Indicators.Left.Value then
+			if config.DRLIndicators then
+				if not drlIndicatorMode.Left then drlIndicatorEngage("Left") end
+				drlIndicatorBlink("Left", true)
+			end
+
+			local activeBright = config.SequentialIndicators and 0 or config.IndicatorLightBrightness
+			doCheck("TrunkLights", "Indicators", 0.02, activeBright, "LeftInd")
+			doCheck("DoorIndicators", door_FL, 0.02, 0)
+			doCheck("SequentialIndicators", lights.Indicators.LeftInd, true)
+			updatelights(lights.Indicators.LeftInd, 0.02, activeBright)
+
+			task.wait(activeFlashRate)
+
+			doCheck("TrunkLights", "Indicators", 1, 0, "LeftInd")
+			doCheck("DoorIndicators", door_FL, 1, 0)
+			doCheck("SequentialIndicators", lights.Indicators.LeftInd, false)
+			updatelights(lights.Indicators.LeftInd.Front, iotp, 0)
+			updatelights(lights.Indicators.LeftInd.Side, iotp, 0)
+			updatelights(lights.Indicators.LeftInd.Rear, 1, 0)
+
+			if config.DRLIndicators then drlIndicatorBlink("Left", false) end
+
+			task.wait(activeFlashRate)
+		end
+		if values.Indicators.Right.Value then
+			if config.DRLIndicators then
+				if not drlIndicatorMode.Right then drlIndicatorEngage("Right") end
+				drlIndicatorBlink("Right", true)
+			end
+
+			local activeBright = config.SequentialIndicators and 0 or config.IndicatorLightBrightness
+			doCheck("TrunkLights", "Indicators", 0.02, activeBright, "RightInd")
+			doCheck("DoorIndicators", door_FR, 0.02, 0)
+			doCheck("SequentialIndicators", lights.Indicators.RightInd, true)
+			updatelights(lights.Indicators.RightInd, 0.02, activeBright)
+
+			task.wait(activeFlashRate)
+
+			doCheck("TrunkLights", "Indicators", 1, 0, "RightInd")
+			doCheck("DoorIndicators", door_FL, 1, 0)
+			doCheck("SequentialIndicators", lights.Indicators.RightInd, false)	
+			updatelights(lights.Indicators.RightInd.Front, iotp, 0)
+			updatelights(lights.Indicators.RightInd.Side, iotp, 0)
+			updatelights(lights.Indicators.RightInd.Rear, 1, 0)
+
+			if config.DRLIndicators then drlIndicatorBlink("Right", false) end
+
+			task.wait(activeFlashRate)
+		end
+		if values.Indicators.Hazard.Value then
+			if config.DRLIndicators then
+				for _, side in ipairs({"Left", "Right"}) do
+					if not drlIndicatorMode[side] then drlIndicatorEngage(side) end
+					drlIndicatorBlink(side, true)
+				end
+			end
+
+			local activeBright = config.SequentialIndicators and 0 or config.IndicatorLightBrightness
+			doCheck("TrunkLights", "Indicators", 0.02, activeBright)
+			doCheck("DoorIndicators", door_FL, 0.02, 0)
+			doCheck("DoorIndicators", door_FR, 0.02, 0)
+			doCheck("SequentialIndicators", lights.Indicators, true)	
+			updatelights(lights.Indicators, 0.02, activeBright)
+
+			task.wait(activeFlashRate)
+
+			doCheck("TrunkLights", "Indicators", 1, 0)
+			doCheck("DoorIndicators", door_FL, 1, 0)
+			doCheck("DoorIndicators", door_FR, 1, 0)
+			doCheck("SequentialIndicators", lights.Indicators, false)	
+			indicatorIllum(iotp)
+			updatelights(lights.Indicators.LeftInd.Rear, 1, 0)
+			updatelights(lights.Indicators.RightInd.Rear, 1, 0)
+
+			if config.DRLIndicators then
+				for _, side in ipairs({"Left", "Right"}) do drlIndicatorBlink(side, false) end
+			end
+
+			task.wait(activeFlashRate)
+		end
+
+		if config.DRLIndicators then
+			if drlIndicatorMode.Left and not values.Indicators.Left.Value and not values.Indicators.Hazard.Value then
+				drlIndicatorDisengage("Left")
+			end
+			if drlIndicatorMode.Right and not values.Indicators.Right.Value and not values.Indicators.Hazard.Value then
+				drlIndicatorDisengage("Right")
+			end
+		end
+	end
+end)
+
+if config.InteriorLights then
+	local center_override, front_override, door_open = false, false, false
+	local int_triggers = car.Body:FindFirstChild("InteriorTriggers")
+	local event1 = int_triggers:FindFirstChild("OverrideTriggers")
+	if #doors > 0 and config.DoorFunctionality then
+		for i, v in pairs(doors) do
+			local event2 = v:FindFirstChild("LightsDoor")
+			event2.Event:Connect(function(s)
+				door_open = s
+				if s then
+					if not center_override then updatelights(lights.Interior.Center, 0.02, 0.38) end
+					if not front_override then updatelights(lights.Interior.Front, 0.02, 0.38) end
+				else
+					if not center_override then updatelights(lights.Interior.Center, 1, 0) end
+					if not front_override then updatelights(lights.Interior.Front, 1, 0) end
+				end
+			end)
+		end
+	end	
+	event1.Event:Connect(function(s, t)
+		if t == "Center" then
+			center_override = s
+			if not door_open then
+				if s then updatelights(lights.Interior.Center, 0.02, 0.38) else updatelights(lights.Interior.Center, 1, 0) end
+			end	
+		elseif t == "Front" then
+			front_override = s
+			if not door_open then
+				if s then updatelights(lights.Interior.Front, 0.02, 0.38) else updatelights(lights.Interior.Front, 1, 0) end	
+			end
+		end	
+	end)	
+end	
+
+script.Parent.OnServerEvent:Connect(function(plr, Fnc, ...)
+	local callback = type(Fnc) == "string" and F[Fnc] or nil
+
+	if type(callback) ~= "function" then
+		warn(
+			("EpicLights: Unknown function '%s' received from %s")
+				:format(tostring(Fnc), plr.Name)
+		)
+		return
+	end
+
+	callback(...)
+end)
