@@ -1,0 +1,709 @@
+-- ClientExhaustDualEmitters (fixed + RPM affects density only at standstill)
+-- Put this where your previous LocalScript was (script.Parent must have Car:ObjectValue and Values/RPM)
+
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- ========== SIMPLE CONFIG (edit these only) ==========
+local CONFIG = {
+	-- RPM / behavior
+	RPM_MAX = 8000,
+
+	-- Overall visibility/density: 0 = no smoke, 1 = original baseline
+	DENSITY = 0.78,
+
+	-- How much more transparent the smoke should be (0..1).
+	TRANSPARENCY_BOOST = 0.36,
+
+	-- Default pipe diameter in studs (overridden by Part attribute or NumberValue)
+	DEFAULT_EXHAUST_DIAMETER = 0.348,
+	REFERENCE_PIPE_DIAMETER = 0.25,
+
+	-- Automatic per-emitter desync strength (0..1). Higher = more independent.
+	DESYNC = 0.9,
+
+	-- LOD: distance where scale begins to reduce
+	DIST_LOD_DISTANCE = 120,
+	DIST_LOD_SCALE = 0.10,
+
+	-- texture (replace with your texture id)
+	SMOKE_TEXTURE_ID = "rbxassetid://PUT_YOUR_TEXTURE_ID_HERE",
+}
+-- ========== end simple config ==========
+
+-- internal derived defaults (you won't normally touch these)
+local RPM_MAX = CONFIG.RPM_MAX
+local SMOKE_TEXTURE_ID = CONFIG.SMOKE_TEXTURE_ID
+local DIST_LOD_DISTANCE = CONFIG.DIST_LOD_DISTANCE
+local DIST_LOD_SCALE = CONFIG.DIST_LOD_SCALE
+local DEFAULT_EXHAUST_DIAMETER = CONFIG.DEFAULT_EXHAUST_DIAMETER
+local REFERENCE_PIPE_DIAMETER = CONFIG.REFERENCE_PIPE_DIAMETER
+
+-- small auto-derived tuning (kept internal)
+local CLOUD_BASE_RATE = 1.0 * CONFIG.DENSITY
+local CLOUD_MAX_RATE = 8.5 * CONFIG.DENSITY
+local CLOUD_BASE_SIZE = 0.40
+local CLOUD_END_SIZE = 1.6
+local CLOUD_LIFE_MIN = 0.9
+local CLOUD_LIFE_MAX = 2.0
+local CLOUD_DRAG = 16
+
+local PUFF_BASE_RATE = 0.6 * CONFIG.DENSITY
+local PUFF_MAX_RATE = 60 * CONFIG.DENSITY
+local PUFF_SPAWN_SIZE_MIN = 0.025
+local PUFF_END_SIZE_MIN = 0.22
+local PUFF_LIFE_MIN = 0.35
+local PUFF_LIFE_MAX = 1.8
+
+local HAZE_BASE_RATE = 0.25 * CONFIG.DENSITY
+local HAZE_MAX_RATE = 5.0 * CONFIG.DENSITY
+local HAZE_LIFE_MIN = 2.5
+local HAZE_LIFE_MAX = 5.5
+local HAZE_SIZE_MIN = 0.08
+local HAZE_SIZE_MAX = 0.6
+local HAZE_DRAG = 8
+
+local BURST_DELTA = 160
+local BURST_MULT = 0.45
+local BURST_CAP = 220
+
+-- <-- UPDATED: only consider standstill when velocity <= 5
+local STOP_SPEED_THRESHOLD = 5
+
+local EXTINGUISH_AFTER = 300
+local FADE_DURATION = 30
+
+local COLD_START_DURATION = 20
+local COLD_START_BOOST = 1.6
+
+local CYLINDERS = 6
+local PULSE_MAX_RPM = 3000
+
+local IDLE_PULSE_RPM = 1500
+local IDLE_PULSE_FREQ = 6.5
+local IDLE_PULSE_AMPLITUDE = 0.12
+local IDLE_PULSE_INTERVAL = 0.06
+
+local NOISE_FREQ = 0.6
+local NOISE_SCALE_SPREAD = 10
+local NOISE_SCALE_ACCEL = 0.6
+local NOISE_SCALE_ROTSPEED = 12
+
+local CONTINUOUS_SCALE = 0.25
+
+-- pipe diameter scaling limits
+local MIN_PIPE_SCALE = 0.6
+local MAX_PIPE_SCALE = 1.6
+
+-- cosmetic extras (small)
+local ROT_SPEED_VARIETY_MIN = 0.75
+local ROT_SPEED_VARIETY_MAX = 1.35
+local SPAWN_JITTER = 0.12
+local BASE_VELOCITY_INHERIT = 0.18
+local MAX_VELOCITY_INHERIT = 0.45
+local BASE_PARTICLE_DRAG_MULT = 0.95
+local MAX_PARTICLE_DRAG_MULT = 1.5
+
+-- helpers
+local function clamp(x, a, b) if x < a then return a end if x > b then return b end return x end
+local function lerp(a, b, t) return a + (b - a) * t end
+
+local container = script.Parent
+local carValue = container:WaitForChild("Car")
+while not carValue.Value do carValue.Changed:Wait() end
+local car = carValue.Value
+
+local valuesFolder = container:WaitForChild("Values")
+local rpmValue = valuesFolder:WaitForChild("RPM")
+
+local body = car:WaitForChild("Body")
+local exhaustFolder = body:WaitForChild("ExhaustSmoke"):WaitForChild("Parts")
+
+-- distance LOD
+local function distanceScale(part)
+	if not camera or not camera.CFrame then return 1 end
+	local d = (camera.CFrame.Position - part.Position).Magnitude
+	if d <= DIST_LOD_DISTANCE then return 1 end
+	local maxD = DIST_LOD_DISTANCE * 3
+	local t = clamp((d - DIST_LOD_DISTANCE) / (maxD - DIST_LOD_DISTANCE), 0, 1)
+	return DIST_LOD_SCALE + (1 - DIST_LOD_SCALE) * (1 - t)
+end
+
+-- find part to read velocity from
+local function findVelocityPart(model)
+	if model.PrimaryPart and model.PrimaryPart:IsA("BasePart") then
+		return model.PrimaryPart
+	end
+	if model:FindFirstChild("Body") then
+		local b = model.Body
+		if b:IsA("BasePart") then return b end
+		for _, c in ipairs(b:GetDescendants()) do
+			if c:IsA("BasePart") then return c end
+		end
+	end
+	for _, c in ipairs(model:GetDescendants()) do
+		if c:IsA("BasePart") then return c end
+	end
+	return nil
+end
+local velPart = findVelocityPart(car)
+
+-- get pipe diameter for a part (in studs)
+local function getPipeDiameter(part)
+	if part.GetAttribute and part:GetAttribute("ExhaustDiameter") then
+		local v = part:GetAttribute("ExhaustDiameter")
+		if type(v) == "number" and v > 0 then return v end
+	end
+	local nv = part:FindFirstChild("ExhaustDiameter")
+	if nv and nv:IsA("NumberValue") and nv.Value > 0 then
+		return nv.Value
+	end
+	if DEFAULT_EXHAUST_DIAMETER and DEFAULT_EXHAUST_DIAMETER > 0 then
+		return DEFAULT_EXHAUST_DIAMETER
+	end
+	if part:IsA("BasePart") and part.Size then
+		return math.max(part.Size.X, part.Size.Y)
+	end
+	return REFERENCE_PIPE_DIAMETER
+end
+
+-- ensure attachment
+local function ensureAttachment(part)
+	local att = part:FindFirstChild("ExhaustAttach")
+	if not att then
+		att = Instance.new("Attachment")
+		att.Name = "ExhaustAttach"
+		att.Position = Vector3.new(0, 0, -0.12)
+		att.Parent = part
+	end
+	return att
+end
+
+-- build emitters
+local exhaustEmitters = {}
+
+for _, part in ipairs(exhaustFolder:GetChildren()) do
+	if part:IsA("BasePart") then
+		local att = ensureAttachment(part)
+		local diameter = getPipeDiameter(part) or REFERENCE_PIPE_DIAMETER
+		local pipeScale = clamp(diameter / REFERENCE_PIPE_DIAMETER, MIN_PIPE_SCALE, MAX_PIPE_SCALE)
+
+		local rotVar = lerp(ROT_SPEED_VARIETY_MIN, ROT_SPEED_VARIETY_MAX, math.random())
+		local dragBase = clamp(BASE_PARTICLE_DRAG_MULT * (1 + (1 - pipeScale) * 0.35), 0.6, MAX_PARTICLE_DRAG_MULT)
+		local velInheritBase = clamp(lerp(BASE_VELOCITY_INHERIT, MAX_VELOCITY_INHERIT, (pipeScale - MIN_PIPE_SCALE) / (MAX_PIPE_SCALE - MIN_PIPE_SCALE)), 0, 1)
+
+		-- find existing emitters (same names supported)
+		local cloud, puff, haze
+		for _, c in ipairs(att:GetChildren()) do
+			if c:IsA("ParticleEmitter") then
+				if c.Name == "ExhaustCloud" then cloud = c
+				elseif c.Name == "ExhaustPuff" or c.Name == "SmokeParticle" then puff = c
+				elseif c.Name == "ExhaustHaze" then haze = c
+				end
+			end
+		end
+		if not cloud then
+			for _, c in ipairs(part:GetChildren()) do
+				if c:IsA("ParticleEmitter") and c.Name == "ExhaustCloud" then cloud = c end
+			end
+		end
+		if not puff then
+			for _, c in ipairs(part:GetChildren()) do
+				if c:IsA("ParticleEmitter") and (c.Name == "ExhaustPuff" or c.Name == "SmokeParticle") then puff = c end
+			end
+		end
+		if not haze then
+			for _, c in ipairs(part:GetChildren()) do
+				if c:IsA("ParticleEmitter") and c.Name == "ExhaustHaze" then haze = c end
+			end
+		end
+
+		-- create missing
+		if not cloud then
+			cloud = Instance.new("ParticleEmitter")
+			cloud.Name = "ExhaustCloud"
+			cloud.Parent = att
+			cloud.Texture = SMOKE_TEXTURE_ID
+			cloud.Rate = CLOUD_BASE_RATE
+			cloud.Lifetime = NumberRange.new(CLOUD_LIFE_MIN, CLOUD_LIFE_MAX)
+			cloud.Size = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, CLOUD_BASE_SIZE * 0.92 * pipeScale),
+				NumberSequenceKeypoint.new(1, CLOUD_END_SIZE * pipeScale)
+			})
+			cloud.Speed = NumberRange.new(0.12, 0.35)
+			cloud.SpreadAngle = Vector2.new(8, 12)
+			cloud.Acceleration = Vector3.new(0, 0.9, 0)
+			cloud.Drag = CLOUD_DRAG * dragBase
+			cloud.LockedToPart = false
+			cloud.Rotation = NumberRange.new(0, 360)
+			cloud.RotSpeed = NumberRange.new(-20 * rotVar, 20 * rotVar)
+			cloud.LightEmission = 0
+			cloud.VelocityInheritance = velInheritBase
+		end
+
+		if not puff then
+			puff = Instance.new("ParticleEmitter")
+			puff.Name = "ExhaustPuff"
+			puff.Parent = att
+			puff.Texture = SMOKE_TEXTURE_ID
+			puff.Rate = PUFF_BASE_RATE
+			puff.Lifetime = NumberRange.new(PUFF_LIFE_MIN, PUFF_LIFE_MAX)
+			puff.Size = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, PUFF_SPAWN_SIZE_MIN * pipeScale),
+				NumberSequenceKeypoint.new(1, PUFF_END_SIZE_MIN * pipeScale)
+			})
+			puff.Speed = NumberRange.new(0.9, 2.0)
+			puff.SpreadAngle = Vector2.new(4, 6)
+			puff.Acceleration = Vector3.new(0, 1.1, 0)
+			puff.Drag = 6 * dragBase
+			puff.LockedToPart = false
+			puff.Rotation = NumberRange.new(0, 360)
+			puff.RotSpeed = NumberRange.new(-40 * rotVar, 40 * rotVar)
+			puff.LightEmission = 0
+			puff.VelocityInheritance = velInheritBase
+		end
+
+		if not haze then
+			haze = Instance.new("ParticleEmitter")
+			haze.Name = "ExhaustHaze"
+			haze.Parent = att
+			haze.Texture = SMOKE_TEXTURE_ID
+			haze.Rate = HAZE_BASE_RATE
+			haze.Lifetime = NumberRange.new(HAZE_LIFE_MIN, HAZE_LIFE_MAX)
+			haze.Size = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, HAZE_SIZE_MIN * pipeScale),
+				NumberSequenceKeypoint.new(1, HAZE_SIZE_MAX * pipeScale)
+			})
+			haze.Speed = NumberRange.new(0.06, 0.2)
+			haze.SpreadAngle = Vector2.new(3, 6)
+			haze.Acceleration = Vector3.new(0, 0.6, 0)
+			haze.Drag = HAZE_DRAG * dragBase
+			haze.LockedToPart = false
+			haze.Rotation = NumberRange.new(0, 360)
+			haze.RotSpeed = NumberRange.new(-12 * rotVar, 12 * rotVar)
+			haze.LightEmission = 0
+			haze.VelocityInheritance = velInheritBase * 0.9
+		end
+
+		-- ensure texture set
+		if (cloud.Texture == "" or cloud.Texture == nil) and SMOKE_TEXTURE_ID ~= "" then cloud.Texture = SMOKE_TEXTURE_ID end
+		if (puff.Texture == "" or puff.Texture == nil) and SMOKE_TEXTURE_ID ~= "" then puff.Texture = SMOKE_TEXTURE_ID end
+		if (haze.Texture == "" or haze.Texture == nil) and SMOKE_TEXTURE_ID ~= "" then haze.Texture = SMOKE_TEXTURE_ID end
+
+		-- per-emitter randomness and desync (automated)
+		local seedX = math.random() * 1000
+		local seedY = math.random() * 1000
+		local seedR = math.random() * 1000
+		local phase = math.random() * math.pi * 2
+		local rateMul = lerp(0.82, 1.20, math.random()) -- per-emitter rate multiplier
+		local pulseBias = lerp(0.82, 1.24, math.random()) -- per-emitter pulse bias
+		local opacityVar = lerp(0.85, 1.12, math.random()) -- tiny opacity variation
+		local rotVar2 = rotVar * lerp(0.85, 1.15, math.random())
+
+		table.insert(exhaustEmitters, {
+			part = part,
+			att = att,
+			cloud = cloud,
+			puff = puff,
+			haze = haze,
+			tempOverride = nil,
+			noiseSeedX = seedX,
+			noiseSeedY = seedY,
+			noiseSeedR = seedR,
+			pulseAccumulator = math.random() * 0.9, -- randomize initial accumulator to avoid sync
+			pipeScale = pipeScale,
+			pipeDiameter = diameter,
+			rotVar = rotVar2,
+			dragBase = dragBase,
+			velInheritBase = velInheritBase,
+			rateMul = rateMul,
+			phase = phase,
+			pulseBias = pulseBias,
+			opacityVar = opacityVar
+		})
+	end
+end
+
+-- read car speed
+local function getCarSpeed()
+	if not velPart then velPart = findVelocityPart(car) end
+	if not velPart or not velPart:IsA("BasePart") then return 0 end
+	local vel = velPart.AssemblyLinearVelocity or velPart.Velocity or Vector3.new(0,0,0)
+	return vel.Magnitude
+end
+
+-- temporary straight emission
+local function temporaryStraightEmission(info, duration)
+	if info.tempOverride then
+		info.tempOverride:Disconnect()
+		info.tempOverride = nil
+	end
+	local puff = info.puff
+	if not puff then return end
+	local oldSpread = puff.SpreadAngle
+	local oldSpeed = puff.Speed
+	puff.SpreadAngle = Vector2.new(1,1)
+	puff.Speed = NumberRange.new(3.0, 6.0)
+	local conn
+	local start = tick()
+	conn = RunService.Heartbeat:Connect(function()
+		if tick() - start >= duration then
+			if puff and puff.Parent then
+				puff.SpreadAngle = oldSpread
+				puff.Speed = oldSpeed
+			end
+			conn:Disconnect()
+			info.tempOverride = nil
+		end
+	end)
+	info.tempOverride = conn
+end
+
+-- visuals
+local extinguishStart = tick()
+local extinguished = false
+local coldStartStart = tick()
+local smokeStart = tick() -- used for long-term gradual transparency fade
+
+local function applyVisuals(rpm)
+	local elapsed = tick() - extinguishStart
+	local fadeT = 0
+	if elapsed > EXTINGUISH_AFTER then
+		fadeT = clamp((elapsed - EXTINGUISH_AFTER) / FADE_DURATION, 0, 1)
+	end
+	if fadeT >= 1 then extinguished = true end
+
+	local coldElapsed = tick() - coldStartStart
+	local coldT = clamp(coldElapsed / COLD_START_DURATION, 0, 1)
+	local coldFactor = 1 - coldT
+
+	local n = clamp((rpm or 0) / RPM_MAX, 0, 1)
+	local intensity = n ^ 1.18
+
+	local idlePulse = 1
+	if rpm < IDLE_PULSE_RPM then
+		idlePulse = 1 + IDLE_PULSE_AMPLITUDE * math.sin(tick() * IDLE_PULSE_FREQ)
+	end
+
+	local speed = getCarSpeed()
+	-- stopped true only when speed <= STOP_SPEED_THRESHOLD (user requested "won't work if velocity > 5")
+	local stopped = speed <= STOP_SPEED_THRESHOLD
+
+	local t = tick()
+
+	-- long-term gradual transparency factor (0 -> no long fade, 1 -> fully faded to transparent)
+	local longFadeT = clamp((t - smokeStart) / (EXTINGUISH_AFTER * 0.8), 0, 1)
+
+	for i, info in ipairs(exhaustEmitters) do
+		local part = info.part
+		local cloud = info.cloud
+		local puff = info.puff
+		local haze = info.haze
+		local ds = distanceScale(part)
+
+		-- per-emitter noise + phase desync
+		local noiseX = math.noise(t * NOISE_FREQ + info.noiseSeedX)
+		local noiseY = math.noise(t * (NOISE_FREQ * 1.1) + info.noiseSeedY)
+		local noiseR = math.noise(t * (NOISE_FREQ * 0.9) + info.noiseSeedR)
+		local phaseMod = 1 + (math.sin(t * (0.9 + (math.noise(info.noiseSeedX)*0.2)) + info.phase) * 0.10 * CONFIG.DESYNC)
+
+		-- Only fully disable emitters if explicitly extinguished OR if car is stopped AND RPM is basically zero
+		if extinguished or (stopped and (rpm or 0) < 1) then
+			if cloud then cloud.Enabled = false end
+			if puff then puff.Enabled = false end
+			if haze then haze.Enabled = false end
+		else
+			if cloud then cloud.Enabled = true end
+			if puff then puff.Enabled = true end
+			if haze then haze.Enabled = true end
+
+			-- local scaled sizes
+			local scale = info.pipeScale or 1
+			local cloud_base_size_local = CLOUD_BASE_SIZE * scale
+			local cloud_end_size_local = CLOUD_END_SIZE * scale
+			local puff_spawn_size_local = PUFF_SPAWN_SIZE_MIN * scale
+			local puff_end_size_local = PUFF_END_SIZE_MIN * scale
+			local haze_size_min_local = HAZE_SIZE_MIN * scale
+			local haze_size_max_local = HAZE_SIZE_MAX * scale
+
+			local spawnJitterFrame = 1 + (math.random() * 2 - 1) * SPAWN_JITTER * 0.35
+
+			-- CLOUD
+			local baseRate = CLOUD_BASE_RATE * idlePulse
+			local coldBoost = 1 + coldFactor * (COLD_START_BOOST - 1)
+
+			-- IMPORTANT: only use RPM 'intensity' to increase density while stopped.
+			-- If moving (speed > STOP_SPEED_THRESHOLD) we treat intensity as 0 for density/opacity influence.
+			local intensityLocal = stopped and intensity or 0
+
+			local cloudRate = lerp(baseRate, CLOUD_MAX_RATE, intensityLocal * 0.5) * coldBoost * info.rateMul * phaseMod
+			cloud.Rate = math.max(0, cloudRate * ds * (1 - fadeT))
+
+			local cLifeMin = lerp(CLOUD_LIFE_MIN * 0.8, CLOUD_LIFE_MIN + 0.6, intensityLocal) * (1 - 0.25 * fadeT) * (1 + 0.12 * coldFactor)
+			local cLifeMax = lerp(CLOUD_LIFE_MAX, CLOUD_LIFE_MAX + 1.2, intensityLocal) * (1 - 0.25 * fadeT) * (1 + 0.16 * coldFactor)
+			cloud.Lifetime = NumberRange.new(cLifeMin, cLifeMax)
+
+			local cSpawn = lerp(cloud_base_size_local * 0.55, cloud_base_size_local * 1.0, 1 - intensityLocal) * (1 + 0.35 * coldFactor) * spawnJitterFrame
+			local cEnd = lerp(cloud_end_size_local * 1.1, cloud_end_size_local * 1.6, intensityLocal) * (1 + 0.25 * coldFactor) * spawnJitterFrame
+			cloud.Size = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, cSpawn * (0.95 + math.random()*0.08)),
+				NumberSequenceKeypoint.new(1, cEnd * (0.95 + math.random()*0.12))
+			})
+
+			-- color: softer, less stark tip contrast
+			local coldColorStart = Color3.fromRGB(235,235,238)
+			local warmColorStart = Color3.fromRGB(85,85,85)
+			local warmColorEnd = Color3.fromRGB(190,190,190)
+			local startCol = Color3.new(
+				lerp(warmColorStart.r, coldColorStart.r, coldFactor),
+				lerp(warmColorStart.g, coldColorStart.g, coldFactor),
+				lerp(warmColorStart.b, coldColorStart.b, coldFactor)
+			)
+			cloud.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, startCol),
+				ColorSequenceKeypoint.new(1, warmColorEnd)
+			})
+
+			-- TRANSPARENCY: throttle-aware only at standstill, otherwise remain more transparent.
+			local transBoostFactor
+			if stopped then
+				-- at standstill: high RPM → lower transparency (more opaque)
+				transBoostFactor = CONFIG.TRANSPARENCY_BOOST * (1 - intensityLocal)
+			else
+				-- while moving: do not let RPM reduce transparency — keep smoke lighter (more transparent)
+				transBoostFactor = CONFIG.TRANSPARENCY_BOOST
+			end
+
+			local alphaMul = 1 + transBoostFactor * 0.95 * info.opacityVar
+			local t0 = clamp(0.18 * (1 - 0.35 * coldFactor) * alphaMul, 0, 0.95)
+			local t1 = clamp(0.5 - 0.25 * coldFactor * (1 - CONFIG.TRANSPARENCY_BOOST*0.2) * info.opacityVar, 0, 0.98)
+
+			-- apply long-term fade toward fully transparent over time (longFadeT)
+			t0 = lerp(t0, 1, longFadeT)
+			t1 = lerp(t1, 1, longFadeT)
+
+			cloud.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, t0),
+				NumberSequenceKeypoint.new(0.4, t1),
+				NumberSequenceKeypoint.new(1, 1)
+			})
+
+			cloud.Speed = NumberRange.new((0.06 + intensityLocal * 0.12) * spawnJitterFrame, (0.22 + intensityLocal * 0.22 + 0.12 * coldFactor) * spawnJitterFrame)
+			cloud.SpreadAngle = Vector2.new(4 + intensityLocal * 8 + noiseX * NOISE_SCALE_SPREAD * 0.6, 6 + intensityLocal * 10 + noiseY * NOISE_SCALE_SPREAD * 0.6)
+			cloud.Acceleration = Vector3.new(noiseX * NOISE_SCALE_ACCEL * 0.4, 0.6 + intensityLocal * 1.2 + 0.25 * coldFactor + noiseY * NOISE_SCALE_ACCEL * 0.4, noiseY * 0.05)
+			cloud.Drag = (CLOUD_DRAG * info.dragBase) * (0.9 + (1 - intensityLocal) * 0.3)
+			cloud.VelocityInheritance = clamp(info.velInheritBase * (0.7 + intensityLocal * 0.5), 0, MAX_VELOCITY_INHERIT)
+			cloud.LockedToPart = false
+			cloud.Rotation = NumberRange.new(0,360)
+			cloud.RotSpeed = NumberRange.new(-20 * info.rotVar + noiseR * (NOISE_SCALE_ROTSPEED*0.5), 20 * info.rotVar + noiseR * (NOISE_SCALE_ROTSPEED*0.5))
+
+			-- PUFF (directional)
+			local puffRate = lerp(PUFF_BASE_RATE * 0.4, PUFF_MAX_RATE, intensityLocal) * info.rateMul * info.pulseBias
+			puff.Rate = math.max(0, math.floor(puffRate * CONTINUOUS_SCALE * ds * (1 - fadeT) * coldBoost))
+			puff.Enabled = puff.Rate > 0
+
+			local pLifeMin = lerp(PUFF_LIFE_MIN, PUFF_LIFE_MIN + 0.8, intensityLocal) * (1 + 0.08 * coldFactor)
+			local pLifeMax = lerp(PUFF_LIFE_MAX, PUFF_LIFE_MAX + 1.6, intensityLocal) * (1 + 0.12 * coldFactor)
+			puff.Lifetime = NumberRange.new(pLifeMin, pLifeMax)
+
+			local spawn = lerp(puff_spawn_size_local * 1.2, puff_spawn_size_local, intensityLocal) * (1 + 0.18 * coldFactor) * spawnJitterFrame
+			local endSize = lerp(puff_end_size_local, puff_end_size_local + 0.8, intensityLocal) * (1 + 0.28 * coldFactor) * spawnJitterFrame
+			puff.Size = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, spawn * (0.9 + math.random()*0.15)),
+				NumberSequenceKeypoint.new(1, endSize * (0.9 + math.random()*0.15))
+			})
+
+			puff.Speed = NumberRange.new(((1.0 + noiseX*0.4) * ds) * (1 - SPAWN_JITTER*0.25), ((4.5 + noiseY*0.6) * ds + 1.1 * coldFactor) * (1 + SPAWN_JITTER*0.45))
+			puff.SpreadAngle = Vector2.new(3 + intensityLocal * 12 + noiseX * (NOISE_SCALE_SPREAD * 0.4), 5 + intensityLocal * 10 + noiseY * (NOISE_SCALE_SPREAD * 0.3))
+			puff.Acceleration = Vector3.new(0, 0.9 + intensityLocal * 2.0 + 0.2 * coldFactor + noiseY * NOISE_SCALE_ACCEL * 0.6, 0)
+			puff.Drag = (5 + (1 - intensityLocal) * 5) * info.dragBase
+			puff.VelocityInheritance = clamp(info.velInheritBase * (0.8 + intensityLocal * 0.5), 0, MAX_VELOCITY_INHERIT)
+
+			puff.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(80,80,80)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(175,175,175))
+			})
+
+			-- puff transparency depends on throttle at standstill; else more transparent
+			local p0 = clamp(0.15 * (1 + transBoostFactor*0.3) * info.opacityVar, 0, 0.9)
+			local p1 = clamp(0.45 + transBoostFactor*0.1 * info.opacityVar, 0, 0.98)
+			p0 = lerp(p0, 1, longFadeT)
+			p1 = lerp(p1, 1, longFadeT)
+			puff.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, p0),
+				NumberSequenceKeypoint.new(0.5, p1),
+				NumberSequenceKeypoint.new(1, 1)
+			})
+
+			-- HAZE
+			local hazeRate = lerp(HAZE_BASE_RATE, HAZE_MAX_RATE, intensityLocal * 0.45) * coldBoost * info.rateMul
+			haze.Rate = math.max(0, hazeRate * ds * (1 - fadeT))
+			local hLifeMin = lerp(HAZE_LIFE_MIN, HAZE_LIFE_MIN + 1.4, intensityLocal) * (1 + 0.08 * coldFactor)
+			local hLifeMax = lerp(HAZE_LIFE_MAX, HAZE_LIFE_MAX + 2.2, intensityLocal) * (1 + 0.12 * coldFactor)
+			haze.Lifetime = NumberRange.new(hLifeMin, hLifeMax)
+			local hSpawn = lerp(haze_size_min_local, haze_size_min_local * 1.8, intensityLocal) * (1 + 0.18 * coldFactor) * spawnJitterFrame
+			local hEnd = lerp(haze_size_max_local * 0.9, haze_size_max_local, intensityLocal) * spawnJitterFrame
+			haze.Size = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, hSpawn * (0.95 + math.random()*0.08)),
+				NumberSequenceKeypoint.new(1, hEnd * (0.95 + math.random()*0.08))
+			})
+			haze.Speed = NumberRange.new(0.06 + noiseX * 0.04, 0.18 + noiseY * 0.06 + 0.06 * intensityLocal)
+			haze.SpreadAngle = Vector2.new(3 + noiseX * 2, 5 + noiseY * 2)
+			haze.Acceleration = Vector3.new(noiseX * 0.12, 0.6 + intensityLocal * 0.8 + noiseY * 0.12, 0)
+			haze.Drag = (HAZE_DRAG * info.dragBase) * (0.95 + (1 - intensityLocal) * 0.2)
+			haze.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(95,95,95)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(200,200,200))
+			})
+
+			-- haze transparency long fade + throttle-only-at-standstill
+			local h0 = clamp(0.12 * (1 + transBoostFactor*0.9) * info.opacityVar, 0, 0.95)
+			local h1 = clamp(0.55 + transBoostFactor*0.4 * info.opacityVar, 0, 0.98)
+			h0 = lerp(h0, 1, longFadeT)
+			h1 = lerp(h1, 1, longFadeT)
+			haze.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, h0),
+				NumberSequenceKeypoint.new(1, h1)
+			})
+
+			-- rotations & small per-frame jitter
+			cloud.LockedToPart = false
+			puff.LockedToPart = false
+			haze.LockedToPart = false
+			cloud.Rotation = NumberRange.new(0,360)
+			cloud.RotSpeed = NumberRange.new(-18 * info.rotVar + noiseR * (NOISE_SCALE_ROTSPEED*0.6), 18 * info.rotVar + noiseR * (NOISE_SCALE_ROTSPEED*0.6))
+			puff.Rotation = NumberRange.new(0,360)
+			puff.RotSpeed = NumberRange.new(-35 * info.rotVar + noiseR * (NOISE_SCALE_ROTSPEED*0.9), 35 * info.rotVar + noiseR * (NOISE_SCALE_ROTSPEED*0.9))
+			haze.Rotation = NumberRange.new(0,360)
+			haze.RotSpeed = NumberRange.new(-10 * info.rotVar + noiseR * 6, 10 * info.rotVar + noiseR * 6)
+		end
+	end
+end
+
+-- burst logic
+local prevRPM = rpmValue.Value or 0
+local function checkBurstAndEmit(rpm)
+	local delta = rpm - prevRPM
+	-- IMPORTANT: do not perform burst emissions if moving faster than STOP_SPEED_THRESHOLD
+	if getCarSpeed() > STOP_SPEED_THRESHOLD then
+		prevRPM = rpm
+		return
+	end
+
+	if delta > BURST_DELTA then
+		local intensity = clamp(rpm / RPM_MAX, 0, 1) ^ 1.12
+		local rawBurst = math.floor((delta / 25) * (1 + intensity * 2.4) * BURST_MULT)
+		local burst = clamp(rawBurst, 6, BURST_CAP)
+		local totalParts = #exhaustEmitters
+		if totalParts == 0 then prevRPM = rpm return end
+		local perPart = math.max(1, math.floor(burst / totalParts))
+
+		for _, info in ipairs(exhaustEmitters) do
+			temporaryStraightEmission(info, 0.18)
+			local ds = distanceScale(info.part)
+			local emitCount = math.max(1, math.floor(perPart * ds * info.rateMul * info.pulseBias))
+			info.puff:Emit(emitCount)
+			info.cloud:Emit(math.max(0, math.floor(emitCount * 0.10)))
+			info.haze:Emit(math.max(0, math.floor(emitCount * 0.02)))
+		end
+	end
+	prevRPM = rpm
+end
+
+-- cylinder-accurate pulses (per-emitter bias & desync)
+spawn(function()
+	local lastTick = tick()
+	while true do
+		local now = tick()
+		local dt = now - lastTick
+		lastTick = now
+
+		local rpm = rpmValue.Value or 0
+		local pulsesPerSecondTotal = (rpm / 60) * (CYLINDERS / 2)
+		local totalEmitters = #exhaustEmitters
+		if totalEmitters > 0 and pulsesPerSecondTotal > 0 then
+			-- base pulses per emitter
+			local base = pulsesPerSecondTotal / totalEmitters
+			local visiblePulseFactor = clamp(1 - (rpm / PULSE_MAX_RPM), 0, 1)
+			for _, info in ipairs(exhaustEmitters) do
+				-- keep pulse behavior primarily for idle / near-idle (when car is nearly stopped)
+				if not extinguished and getCarSpeed() <= STOP_SPEED_THRESHOLD + 0.5 then
+					-- per-emitter biased accumulation
+					local bias = info.pulseBias
+					info.pulseAccumulator = info.pulseAccumulator + base * bias * dt * visiblePulseFactor * (0.85 + (math.noise(info.noiseSeedX + now*0.1)*0.3))
+					if info.pulseAccumulator >= 1 then
+						local emitCount = math.floor(info.pulseAccumulator)
+						info.pulseAccumulator = info.pulseAccumulator - emitCount
+						emitCount = math.max(1, math.floor(emitCount * (0.7 + math.random()*0.6)))
+						local ds = distanceScale(info.part)
+						local finalEmit = math.max(0, math.floor(emitCount * ds * info.rateMul))
+						if finalEmit > 0 and info.puff and info.cloud then
+							temporaryStraightEmission(info, 0.10 + (math.random()*0.05))
+							info.puff:Emit(finalEmit)
+							info.cloud:Emit(math.max(0, math.floor(finalEmit * 0.06)))
+							info.haze:Emit(math.max(0, math.floor(finalEmit * 0.01)))
+						end
+					end
+				else
+					-- reset accumulator while moving or extinguished so pulses don't stack into one emitter
+					info.pulseAccumulator = 0
+				end
+			end
+		end
+
+		wait(0.01)
+	end
+end)
+
+-- initial apply
+applyVisuals(rpmValue.Value or 0)
+
+-- reactive updates
+rpmValue.Changed:Connect(function()
+	local rpm = rpmValue.Value or 0
+	applyVisuals(rpm)
+	checkBurstAndEmit(rpm)
+end)
+
+-- periodic apply
+spawn(function()
+	while true do
+		applyVisuals(rpmValue.Value or 0)
+		wait(0.12)
+	end
+end)
+
+-- small jitter loop (keeps micro-variation)
+spawn(function()
+	while true do
+		for _, info in ipairs(exhaustEmitters) do
+			if info.cloud and info.puff and info.haze then
+				local rv = info.rotVar
+				info.cloud.RotSpeed = NumberRange.new(-18 * rv + math.random()*6, 18 * rv + math.random()*6)
+				info.puff.RotSpeed = NumberRange.new(-35 * rv + math.random()*12, -35 * rv + math.random()*70)
+				info.haze.RotSpeed = NumberRange.new(-10 * rv + math.random()*6, -10 * rv + math.random()*20)
+
+				local sj = 1 + (math.random()*2-1) * SPAWN_JITTER
+				local cs = info.cloud.Speed
+				info.cloud.Speed = NumberRange.new(cs.Min * sj, cs.Max * sj)
+				local ps = info.puff.Speed
+				info.puff.Speed = NumberRange.new(ps.Min * sj, ps.Max * sj)
+				local hs = info.haze.Speed
+				info.haze.Speed = NumberRange.new(hs.Min * sj, hs.Max * sj)
+
+				local vj = 1 + (math.random()*2-1) * 0.12
+				info.cloud.VelocityInheritance = clamp(info.velInheritBase * vj, 0, MAX_VELOCITY_INHERIT)
+				info.puff.VelocityInheritance = clamp(info.velInheritBase * 0.9 * vj, 0, MAX_VELOCITY_INHERIT)
+				info.haze.VelocityInheritance = clamp(info.velInheritBase * 0.8 * vj, 0, MAX_VELOCITY_INHERIT)
+
+				local dj = 1 + (math.random()*2-1) * 0.12
+				info.cloud.Drag = clamp((CLOUD_DRAG * info.dragBase) * dj, 0.01, CLOUD_DRAG * MAX_PARTICLE_DRAG_MULT)
+				info.puff.Drag = clamp((5 * info.dragBase) * dj, 0.01, 20)
+				info.haze.Drag = clamp((HAZE_DRAG * info.dragBase) * dj, 0.01, HAZE_DRAG * MAX_PARTICLE_DRAG_MULT)
+			end
+		end
+		wait(0.14)
+	end
+end)
