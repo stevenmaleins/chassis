@@ -1,0 +1,125 @@
+--[[
+
+   ____ ___   ____ _____ __    ____ _____ __ __ ______ ____  _   __ ____
+  / __// _ \ /  _// ___// /   /  _// ___// // //_  __// __/ | | / // / /
+ / _/ / ___/_/ / / /__ / /__ _/ / / (_ // _  /  / /  _\ \   | |/ //_  _/
+/___//_/   /___/ \___//____//___/ \___//_//_/  /_/  /___/   |___/  /_/  
+                            by VG3O_J
+                 discord: https://discord.gg/Vk7uGNnX9M  
+                            
+]]--
+
+local config = {}
+
+--------------------------------------------------------------------------------
+-- [ 1. CORE TOGGLES & SETTINGS ]
+--------------------------------------------------------------------------------
+config.LightType             = "Incandescent"  -- "Incandescent" or "LED" (Controls tween fade speeds)
+config.InteriorLights        = false 
+config.DoorFunctionality     = false 
+config.PlateLights           = false 
+config.IlluminatedReflectors = false 
+config.TrunkLights           = false  
+config.DoorIndicators        = false 
+
+config.RunningHeadlight      = false 
+config.RunningOnOpen         = false 
+config.RunningLightType      = "LED"
+
+--------------------------------------------------------------------------------
+-- [ 2. EMISSIVE STRENGTHS (SURFACE APPEARANCE GLOW) ]
+--------------------------------------------------------------------------------
+config.LowBeamEmissive       = 40
+config.HighBeamEmissive      = 40
+config.RunningLightEmissive  = 20
+config.FogLightEmissive      = 50
+config.RearLightEmissive     = 20
+config.BrakeLightEmissive    = 25
+config.ReverseLightEmissive  = 50
+config.PlateLightEmissive    = 50
+config.InteriorLightEmissive = 50
+config.ReflectorEmissive     = 50
+
+-- Standard Indicator Emissives
+config.FrontIndicatorEmissive = 20
+config.SideIndicatorEmissive  = 20
+config.RearIndicatorEmissive  = 40
+
+--------------------------------------------------------------------------------
+-- [ 3. PHYSICAL LIGHT BRIGHTNESS & RANGE (SPOTLIGHTS / POINTLIGHTS) ]
+--------------------------------------------------------------------------------
+config.LowBeamBrightness      = 0.5
+config.LowBeamRange           = 45
+
+config.HighBeamBrightness     = 1
+config.HighBeamRange          = 60
+
+config.FogLightBrightness     = 3
+config.FogLightRange          = 48
+
+config.RearLightBrightness    = 0.15
+config.RearLightRange         = 12
+
+config.BrakeLightBrightness   = 0.5
+config.BrakeLightRange        = 15
+
+config.ReverseLightBrightness = 0.2
+config.ReverseLightRange      = 10
+
+config.IndicatorColor           = Color3.fromRGB(255, 128, 0)
+config.IndicatorLightBrightness = 0.4
+config.IndicatorLightRange      = 12
+
+-- Running light physical range
+config.RunningLightRange        = 30
+
+--------------------------------------------------------------------------------
+-- [ 4. DUAL-FUNCTION LIGHT SYSTEMS ]
+--------------------------------------------------------------------------------
+-- REAR BRAKES: Rear running lights become brighter when the brake is pressed.
+config.DualFunctionRearBrake           = false 
+config.DualFunctionRearBrakeEmissive   = 50 
+config.DualFunctionRearBrakeBrightness = 3 
+
+-- HEADLIGHTS (LNH): Lowbeam meshes named "LNH" act as highbeams when flashed/activated.
+config.DualFunctionLowBeam             = false 
+config.DualFunctionLowBeamEmissive     = 40 -- Max glow of the LNH part when Highbeams are active
+
+--------------------------------------------------------------------------------
+-- [ 5. DRL (DAYTIME RUNNING LIGHT) SETTINGS ]
+--------------------------------------------------------------------------------
+config.DRLIndicators        = true 
+config.DRLIndicatorColor    = Color3.fromRGB(255, 51, 0) 
+config.DRLIndicatorEmissive = 20 
+config.DRLColor             = Color3.fromRGB(255, 255, 255)
+config.RearDRLs             = true 
+config.DRLHeadlightOff      = "No" -- Determines if DRL turns off when Headlights are on
+
+--------------------------------------------------------------------------------
+-- [ 6. SEQUENTIAL INDICATOR SETTINGS ]
+--------------------------------------------------------------------------------
+config.SequentialIndicators = false 
+config.SequentialMode       = "Filling" -- "Filling" or "Moving"
+config.SequentialFillHold   = 0.4 
+config.IndicatorFlashRate   = 0.4 
+
+--------------------------------------------------------------------------------
+-- [ 7. POPUP HEADLIGHT SETTINGS ]
+--------------------------------------------------------------------------------
+config.PopupsEnabled   = false 
+config.PopupHingeAngle = -0.75 
+config.PopupHingeType  = "Single" -- "Single" or "Dual"
+
+--------------------------------------------------------------------------------
+-- [ 8. KEYBINDS ]
+--------------------------------------------------------------------------------
+config.Headlights      = Enum.KeyCode.L
+config.RunningLights   = Enum.KeyCode.N
+config.FogLights       = Enum.KeyCode.J
+config.SignalLeft      = Enum.KeyCode.Z
+config.SignalRight     = Enum.KeyCode.C
+config.Hazards         = Enum.KeyCode.X
+config.Popups          = Enum.KeyCode.B
+config.HighBeamFlash   = Enum.KeyCode.G
+
+return config
