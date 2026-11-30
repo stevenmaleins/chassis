@@ -1,0 +1,139 @@
+-- [[ ADVANCED HAPTIC FEEDBACK SYSTEM ]] --
+local HapticService = game:GetService("HapticService")
+local _LastGear = 0
+local _WasOn = _IsOn -- FIXED: Initializes to current state so it doesn't trigger on entering!
+local _ShiftTimer = 0
+local _IsDownshift = false
+local _EngineStartTimer = 0
+local _StallTimer = 0
+local _LandingTimer = 0
+local _WasAirborne = false
+
+-- Set default setting for the L3 Menu to read
+player:SetAttribute("VibrationEnabled", true)
+
+local function UpdateHaptics(dt)
+	-- Read the toggle from the L3 Menu
+	local isVibOn = player:GetAttribute("VibrationEnabled")
+
+	if not isVibOn or Pred.InputSource ~= "Gamepad" then 
+		pcall(function()
+			HapticService:SetMotor(Enum.UserInputType.Gamepad1, Enum.VibrationMotor.Large, 0)
+			HapticService:SetMotor(Enum.UserInputType.Gamepad1, Enum.VibrationMotor.Small, 0)
+			HapticService:SetMotor(Enum.UserInputType.Gamepad1, Enum.VibrationMotor.LeftHand, 0)
+			HapticService:SetMotor(Enum.UserInputType.Gamepad1, Enum.VibrationMotor.RightHand, 0)
+		end)
+		return 
+	end
+
+	local outLarge, outSmall, outLeft, outRight = 0, 0, 0, 0
+
+	-- 1. Engine Startup & Stall
+	if _IsOn and not _WasOn then
+		_EngineStartTimer = 0.8 -- 0.8 seconds total sequence
+	elseif not _IsOn and _WasOn and _IThrot > 0.1 then 
+		_StallTimer = 0.3
+	end
+	_WasOn = _IsOn
+
+	if _EngineStartTimer > 0 then
+		_EngineStartTimer = math.max(0, _EngineStartTimer - dt)
+		if _EngineStartTimer > 0.4 then
+			local shake = math.sin(tick() * 50) 
+			outLeft = shake > 0 and 1 or 0
+			outRight = shake < 0 and 1 or 0
+			outLarge = 0.8
+		else
+			local fade = _EngineStartTimer / 0.4
+			outSmall = fade * 0.8
+			outLeft, outRight = outSmall, outSmall
+		end
+	end
+
+	if _StallTimer > 0 then
+		_StallTimer = math.max(0, _StallTimer - dt)
+		outLarge = 1.0 
+		outSmall = 1.0
+	end
+
+	-- 2. The Shift (Upshift "Plup" vs Downshift "Blip")
+	if _CGear ~= _LastGear and _CGear > 0 then
+		_ShiftTimer = 0.15
+		_IsDownshift = _CGear < _LastGear
+	end
+	_LastGear = _CGear
+
+	if _ShiftTimer > 0 then
+		_ShiftTimer = math.max(0, _ShiftTimer - dt)
+
+		if _IsDownshift then
+			-- DOWNSHIFT: ONLY small motors, much weaker
+			if _ShiftTimer > 0.1 then
+				outSmall = 0.5 -- Quick, light buzz
+				outLarge = 0.0 -- No heavy clunk at all
+			else
+				outSmall = 0.2 -- Trailing fade
+			end
+		else
+			-- UPSHIFT: Heavy mechanical clunk, trailing plup
+			if _ShiftTimer > 0.08 then
+				outLarge = 0.9 
+			else
+				outSmall = 0.7 
+			end
+		end
+	end
+
+	-- 3. Shift Light & Redline Bounce
+	if _IsOn and _CGear > 0 then
+		if _RPM >= _Tune.Redline - 150 then
+			outSmall = math.max(outSmall, 0.8)
+		elseif _RPM >= _Tune.ShiftRPM then
+			local pulse = (math.sin(tick() * 30) + 1) / 2
+			outSmall = math.max(outSmall, pulse * 0.3)
+		end
+	end
+
+	-- 4. Launch Control Oscillation
+	local IsPreppingLaunch = _InBrake > 0.1 and _Velocity.Magnitude < 10 and _CGear ~= 0 and (not _TCS)
+	local LaunchActive = IsPreppingLaunch and _InThrot > 0.5
+	if LaunchActive then
+		local osc = math.sin(tick() * 60) 
+		outLeft = math.max(outLeft, osc > 0 and 0.6 or 0)
+		outRight = math.max(outRight, osc < 0 and 0.6 or 0)
+		outLarge = math.max(outLarge, 0.3)
+		outSmall = math.max(outSmall, 0.5)
+	end
+
+	-- 5. Airborne & Landing Brum (FIXED)
+	local rayOrigin = _Center.Position
+	local rayDirection = Vector3.new(0, -15, 0) -- Look further down
+	local params = RaycastParams.new()
+	params.FilterDescendantsInstances = {car}
+	params.FilterType = Enum.RaycastFilterType.Exclude
+
+	local rayHit = workspace:Raycast(rayOrigin, rayDirection, params)
+	-- It is airborne IF it doesn't hit the ground OR the ground is more than the wheel radius + 2 studs away
+	local isAirborne = (rayHit == nil) or (rayHit.Distance > (wDia/2 + 2))
+
+	-- ONLY trigger if we were airborne, are now on the ground, and falling fast
+	if not isAirborne and _WasAirborne and _Velocity.Y < -15 then
+		_LandingTimer = 0.4
+	end
+	_WasAirborne = isAirborne
+
+	if _LandingTimer > 0 then
+		_LandingTimer = math.max(0, _LandingTimer - dt)
+		local fade = _LandingTimer / 0.4
+		outLarge = math.max(outLarge, fade * 1.0) 
+	end
+
+	-- APPLY TO CONTROLLER
+	pcall(function()
+		HapticService:SetMotor(Enum.UserInputType.Gamepad1, Enum.VibrationMotor.Large, outLarge)
+		HapticService:SetMotor(Enum.UserInputType.Gamepad1, Enum.VibrationMotor.Small, outSmall)
+		HapticService:SetMotor(Enum.UserInputType.Gamepad1, Enum.VibrationMotor.LeftHand, outLeft)
+		HapticService:SetMotor(Enum.UserInputType.Gamepad1, Enum.VibrationMotor.RightHand, outRight)
+	end)
+end
+-- [[ END HAPTICS ]] --
