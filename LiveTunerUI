@@ -1,0 +1,1645 @@
+--=============================================================================
+-- A-CHASSIS LIVE TUNER V3
+-- LocalScript. Replace the old "Live Tuner" script inside "A-Chassis Interface".
+--
+--  * every live-tunable value from A-Chassis Tune, grouped into tabs
+--  * sliders / toggles / segmented options / exact text entry, search, reset per row
+--  * Suspension > Spring View: design diagram + live spring diagram per wheel
+--  * auto-save per car: values, presets, last tab and window position survive
+--    leaving the car, re-entering, and car respawns (until you leave the game)
+--  * Export page with copy-paste Lua for your Tune module
+--
+-- Needs the patched Drive "Section 7.5" and Initialize "Live Tuner Server
+-- Replication" from LiveTuner_Patches.lua for the extra live settings.
+--=============================================================================
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+local car = script.Parent.Car.Value
+local TuneModule = car["A-Chassis Tune"]
+local _Tune = require(TuneModule)
+local Units = require(TuneModule.README.Units)
+local PlayerGui = player:WaitForChild("PlayerGui")
+local MM = Units.Length_mm -- millimetres per stud
+
+-- Remove any dead tuner left over from a previous seat (its script was destroyed
+-- when the interface was removed, so its buttons no longer work).
+for _, g in PlayerGui:GetChildren() do
+	if g.Name == "LiveTunerGUI" then g:Destroy() end
+end
+
+-- Bridge to Drive (created first so Drive's WaitForChild finds it immediately)
+local liveTuneEvent = car:FindFirstChild("LiveTuneEvent")
+if not liveTuneEvent then
+	liveTuneEvent = Instance.new("BindableEvent")
+	liveTuneEvent.Name = "LiveTuneEvent"
+	liveTuneEvent.Parent = car
+end
+local liveTuneRemote = car:WaitForChild("LiveTuneRemote", 5)
+
+--=============================================================================
+-- UTILITIES
+--=============================================================================
+local C = {
+	bg = Color3.fromRGB(14, 14, 17),
+	panel = Color3.fromRGB(23, 23, 27),
+	panel2 = Color3.fromRGB(32, 32, 38),
+	stroke = Color3.fromRGB(58, 58, 68),
+	text = Color3.fromRGB(236, 236, 241),
+	sub = Color3.fromRGB(150, 150, 163),
+	accent = Color3.fromRGB(56, 189, 248),
+	good = Color3.fromRGB(74, 222, 128),
+	warn = Color3.fromRGB(251, 191, 36),
+	bad = Color3.fromRGB(248, 113, 113),
+	static = Color3.fromRGB(167, 139, 250),
+}
+
+local function New(class, props)
+	local inst = Instance.new(class)
+	local parent
+	for k, v in props do
+		if k == "Parent" then parent = v else inst[k] = v end
+	end
+	inst.Parent = parent
+	return inst
+end
+local function corner(inst, r) return New("UICorner", {CornerRadius = UDim.new(0, r), Parent = inst}) end
+local function stroke(inst, color, th)
+	return New("UIStroke", {Color = color, Thickness = th or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = inst})
+end
+
+local function deepcopy(v)
+	if type(v) ~= "table" then return v end
+	local c = {}
+	for k, x in v do c[k] = deepcopy(x) end
+	return c
+end
+local function deepEqual(a, b)
+	if type(a) ~= type(b) then return false end
+	if type(a) == "number" then return math.abs(a - b) < 1e-9 end
+	if type(a) ~= "table" then return a == b end
+	for k, v in a do if not deepEqual(v, b[k]) then return false end end
+	for k in b do if a[k] == nil then return false end end
+	return true
+end
+local function decimalsOf(step)
+	local s = string.format("%.8f", step)
+	s = s:gsub("0+$", "")
+	local dot = s:find("%.")
+	return dot and (#s - dot) or 0
+end
+local function snap(v, step, dec)
+	if not step or step <= 0 then return v end
+	local s = math.floor(v / step + 0.5) * step
+	return tonumber(string.format("%." .. (dec or 3) .. "f", s))
+end
+local function fmtNum(v, dec)
+	if type(v) ~= "number" then return tostring(v) end
+	local s = string.format("%." .. (dec or 3) .. "f", v)
+	if s:find("%.") then
+		s = s:gsub("0+$", "")
+		s = s:gsub("%.$", "")
+	end
+	return s
+end
+local function sk(def) return def.parent and (def.parent .. "." .. def.key) or def.key end
+
+local wheelDia = 0
+for _, w in car.Wheels:GetChildren() do
+	if w:IsA("BasePart") then wheelDia = math.max(wheelDia, w.Size.Y) end
+end
+wheelDia = wheelDia * MM / 1000 -- metres
+
+-- forward declarations for custom pages
+local buildSpringView, buildPresets, buildExport
+local StatusLabel
+
+--=============================================================================
+-- SETTING DEFINITIONS
+--=============================================================================
+local STATIC = {apply = "static"}   -- baked in when the car is built: saved + exported, not live
+local SRV = {server = true}         -- also replicated to the server
+
+local function num(key, label, min, max, step, unit, desc, x)
+	local d = {kind = "number", key = key, label = label, min = min, max = max, step = step,
+		unit = unit or "", desc = desc or "", apply = "live"}
+	if x then for k, v in x do d[k] = v end end
+	return d
+end
+local function bool(key, label, desc, x)
+	local d = {kind = "bool", key = key, label = label, desc = desc or "", apply = "live"}
+	if x then for k, v in x do d[k] = v end end
+	return d
+end
+local function opt(key, label, options, desc, x)
+	local d = {kind = "option", key = key, label = label, options = options, desc = desc or "", apply = "live"}
+	if x then for k, v in x do d[k] = v end end
+	return d
+end
+local function txt(key, label, desc, x)
+	local d = {kind = "text", key = key, label = label, desc = desc or "", apply = "live"}
+	if x then for k, v in x do d[k] = v end end
+	return d
+end
+local function sec(t) return {kind = "sec", label = t} end
+local function note(t) return {kind = "note", label = t} end
+local RATIOS = {kind = "ratios"}
+
+local function gearLabel(i)
+	if _Tune.Ratios[1] == 0 then
+		if i == 1 then return "Park" elseif i == 2 then return "Reverse" elseif i == 3 then return "Neutral" end
+		return "Gear " .. (i - 3)
+	end
+	if i == 1 then return "Reverse" elseif i == 2 then return "Neutral" end
+	return "Gear " .. (i - 2)
+end
+
+local function ratioDesc(def, v)
+	local rev = (_Tune.Ratios[1] == 0) and 2 or 1
+	if def.index < rev then return "Parking gear" end
+	if def.index == rev then return "Reverse ratio" end
+	if def.index == rev + 1 then return "Neutral ratio" end
+	if v <= 0 then return "-" end
+	local fd = _Tune.FinalDrive * _Tune.FDMult
+	local circ = math.pi * wheelDia
+	local function spd(rpm) return rpm / (v * fd) * circ * 60 / 1000 end
+	return string.format("%.0f km/h @ shift   %.0f km/h @ redline", spd(_Tune.ShiftRPM), spd(_Tune.Redline))
+end
+
+local function expand(rows)
+	local out = {}
+	for _, d in rows do
+		if d.kind == "ratios" then
+			for i = 1, #_Tune.Ratios do
+				table.insert(out, {kind = "number", key = "Ratios", index = i, label = gearLabel(i), min = 0, max = 12,
+					step = 0.01, unit = "", desc = "", descFn = ratioDesc, apply = "live"})
+			end
+		else
+			table.insert(out, d)
+		end
+	end
+	return out
+end
+
+local function sus(p, name)
+	return {
+		sec(name .. " axle"),
+		num(p .. "SusStiffness", "Spring Stiffness", 0.5, 100, 0.1, "kgf/mm", "Spring rate", SRV),
+		num(p .. "SusDamping", "Damping", 0, 50, 0.1, "k kg/s", "Damper rate (thousands of kg/s)", SRV),
+		num(p .. "SwayBar", "Sway Bar", 0, 100, 0.1, "kgf/mm", "More = less body roll", SRV),
+		num(p .. "SusLength", "Base Length", 0.3, 5, 0.01, "studs", "Reference spring height", SRV),
+		num(p .. "PreCompress", "Pre-compress", -1, 2, 0.01, "studs", "Added to base height = free length", SRV),
+		num(p .. "ExtensionLim", "Extension Limit", 0, 2, 0.01, "studs", "Max extension travel (rebound stop)", SRV),
+		num(p .. "CompressLim", "Compression Limit", 0, 2, 0.01, "studs", "Max compression travel (bump stop)", SRV),
+	}
+end
+local function join(...)
+	local out = {}
+	for _, t in {...} do for _, v in t do table.insert(out, v) end end
+	return out
+end
+
+local STATIC_NOTE = note("STATIC values are baked in when the car is built. They are saved, shown and included in Export, but do not change the running car. Paste the exported values into your Tune module and rebuild.")
+
+local Categories = {
+	{Name = "Engine", Pages = {
+		{Name = "Torque Curve", Rows = {
+			sec("Naturally aspirated"),
+			bool("Engine", "Combustion Engine", "Enable the NA engine model"),
+			num("PeakTorque", "Peak Torque", 0, 2500, 5, "lb-ft", "Maximum engine torque"),
+			num("PeakTorqueRPM", "Peak Torque RPM", 1000, 12000, 50, "rpm", "RPM where peak torque is reached"),
+			num("IdleRPM", "Idle RPM", 300, 3000, 10, "rpm", "Desired idle speed"),
+			num("IdleTorque", "Idle Torque", 0, 1000, 1, "lb-ft", "Torque at idle"),
+			num("IdleTorqueCurve", "Idle Curve", 0.05, 3, 0.01, "", "Curve shape idle to peak"),
+			num("Redline", "Redline", 2000, 15000, 50, "rpm", "Maximum RPM"),
+			num("RedlineTorque", "Redline Torque", 0, 1500, 1, "lb-ft", "Torque at redline"),
+			num("RedlineTorqueCurve", "Redline Curve", 0.05, 3, 0.01, "", "Curve shape peak to redline"),
+			num("ShiftRPM", "Shift RPM", 2000, 15000, 50, "rpm", "Auto-shift point", {check = function(v)
+				if v > _Tune.Redline then return "Shift RPM is above the redline" end
+			end}),
+			sec("Variable valve lift (VTEC)"),
+			num("VVLTorque", "VVL Torque", 0, 200, 1, "lb-ft", "Extra torque, 0 turns it off"),
+			num("VVLRPM", "VVL Activation", 1000, 12000, 50, "rpm", "RPM where VVL kicks in"),
+			num("VVLTime", "VVL Ramp", 50, 3000, 10, "rpm", "RPM range of the transition"),
+			num("VVLCurve", "VVL Curve", 0.0001, 0.05, 0.0001, "", "Shape of the transition"),
+			sec("Limit"),
+			num("HPLimit", "Horsepower Limit", 0, 5000, 5, "hp", "0 = off"),
+		}},
+		{Name = "Response", Rows = {
+			sec("Idle"),
+			num("IdleThrottle", "Idle Throttle", 0, 50, 0.5, "%", "Throttle with no input"),
+			num("IdleDamping", "Idle Damping", 100, 10000, 50, "rpm", "Higher shifts the real idle RPM"),
+			num("IdlePadding", "Idle Padding", 0, 2000, 10, "rpm", "Added on top of idle RPM"),
+			bool("RemoveCreep", "Remove Creep", "Slip the clutch below idle with no throttle"),
+			sec("Pedal response"),
+			num("ThrotAccel", "Throttle Accel", 0.01, 1, 0.01, "", "Throttle rise per tick"),
+			num("ThrotDecel", "Throttle Decel", 0.01, 1, 0.01, "", "Throttle fall per tick"),
+			num("BrakeAccel", "Brake Accel", 0.01, 1, 0.01, "", "Brake rise per tick"),
+			num("BrakeDecel", "Brake Decel", 0.01, 1, 0.01, "", "Brake fall per tick"),
+			sec("Engine speed"),
+			num("RevAccel", "Rev Accel", 10, 1000, 5, "rpm", "RPM gain with clutch engaged"),
+			num("RevDecay", "Rev Decay", 0, 300, 1, "rpm", "RPM loss with clutch engaged"),
+			num("RevDecayRPM", "Rev Decay (RPM based)", 0, 500, 1, "rpm", "RPM loss that grows with engine speed"),
+			num("Flywheel", "Flywheel", 10, 1000, 5, "", "Higher = quicker response, lower = steadier"),
+			num("DumpMult", "Clutch Dump Mult", 0, 3, 0.05, "", "Flywheel energy when dumping clutch"),
+			num("RevBounce", "Rev Bounce", 0, 500, 5, "rpm", "Kickback from redline"),
+			bool("OverRev", "Allow Over-rev", "Let RPM exceed redline"),
+			num("InclineComp", "Incline Compensation", 0, 3, 0.05, "", "Torque boost on hills"),
+			sec("Neutral limiter"),
+			bool("NeutralLimit", "Neutral Rev Limiter", "Different limiter in neutral"),
+			num("NeutralRevRPM", "Neutral Limit", 1000, 12000, 50, "rpm", "Limiter RPM in neutral"),
+			bool("LimitClutch", "Limit With Clutch", "Also limit while clutch is down"),
+			sec("Ignition"),
+			num("IgnitionRPM", "Ignition RPM", 500, 5000, 50, "rpm", "Revs while cranking"),
+			num("IgnitionAccel", "Ignition Accel", 1, 200, 1, "", "RPM gain while cranking"),
+			num("IgnitionMinRPM", "Ignition Min RPM", 100, 3000, 10, "rpm", "RPM needed to start"),
+			bool("Stall", "Stalling", "Allow the engine to stall"),
+		}},
+	}},
+	{Name = "Aspiration", Pages = {
+		{Name = "Turbo", Rows = {
+			num("Turbochargers", "Turbo Count", 0, 8, 1, "", "0 = no turbo"),
+			num("T_Boost", "Max Boost", 0, 60, 0.1, "psi", "Boost of one turbo"),
+			num("T_PeakRPM", "Peak Boost RPM", 1000, 12000, 50, "rpm", "RPM at max boost", {check = function(v)
+				if v < 100 then return "In RPM, not thousands. This looks too low (try 5950)" end
+			end}),
+			num("T_IdleBoost", "Idle Boost", 0, 30, 0.1, "psi", "Boost at idle"),
+			num("T_Curve", "Boost Curve", 0.01, 2, 0.01, "", "Shape idle to peak"),
+			num("T_Efficiency", "Efficiency", 0, 30, 0.1, "", "Torque per psi"),
+			num("T_Size", "Turbo Size", 0.5, 20, 0.1, "", "Larger = less boost from horsepower"),
+			num("T_SpoolIncrease", "Spool Up", 0.01, 1, 0.01, "", "Response while spooling"),
+			num("T_SpoolDecrease", "Spool Down", 0.01, 1, 0.01, "", "Response while falling"),
+		}},
+		{Name = "Supercharger", Rows = {
+			num("Superchargers", "Supercharger Count", 0, 4, 1, "", "0 = none"),
+			num("S_Boost", "Max Boost", 0, 40, 0.1, "psi", "Boost of one supercharger"),
+			num("S_PeakRPM", "Peak Boost RPM", 1000, 12000, 50, "rpm", "RPM at max boost"),
+			num("S_IdleBoost", "Idle Boost", 0, 40, 0.1, "psi", "Boost at idle"),
+			num("S_IdleCurve", "Idle Curve", 0.01, 2, 0.01, "", "Shape idle to peak"),
+			num("S_RedlineBoost", "Redline Boost", 0, 40, 0.1, "psi", "Boost at redline"),
+			num("S_RedlineCurve", "Redline Curve", 0.01, 2, 0.001, "", "Shape peak to redline"),
+			num("S_Efficiency", "Efficiency", 0, 30, 0.01, "", "Torque per psi"),
+			num("S_Response", "Response", 0.01, 1, 0.01, "", "Throttle response"),
+		}},
+		{Name = "Electric", Rows = {
+			bool("Electric", "Electric Motor", "Enable the electric motor model"),
+			num("E_Torque", "Motor Torque", 0, 2000, 1, "lb-ft", "Peak electric torque"),
+			num("E_TransitionRPM", "Transition RPM", 0, 20000, 50, "rpm", "Torque starts decaying here"),
+			num("E_Redline", "Motor Redline", 1000, 30000, 100, "rpm", "Max motor RPM"),
+			num("E_RedlineTorque", "Redline Torque", 0, 2000, 1, "lb-ft", "Torque at motor redline"),
+			num("E_Curve", "Decay Curve", 0.01, 3, 0.01, "", "Shape after transition"),
+		}},
+	}},
+	{Name = "Transmission", Pages = {
+		{Name = "Clutch", Rows = {
+			bool("Clutch", "Realistic Clutch", "Off = acts like AC6.81T"),
+			opt("ClutchType", "Clutch Type", {"Clutch", "TorqueConverter", "CVT"}, "Clutch, torque converter or CVT"),
+			opt("ClutchMode", "Clutch Mode", {"New", "Old"}, "New = speed only, Old = speed and RPM"),
+			bool("ClutchRel", "Lift To Shift", "Must lift throttle to upshift (manual)"),
+			num("ClutchEngage", "Engage Rate", 0, 99, 1, "", "0 = instant, 99 = very slow"),
+			num("SpeedEngage", "Engage Speed", 1, 200, 1, "km/h", "Speed where the clutch fully engages"),
+			num("ClutchRPMMult", "Clutch RPM Mult", 0, 3, 0.05, "", "Only used in Old mode"),
+			sec("Torque converter"),
+			bool("TQLock", "Converter Lock", "Lock at a certain RPM"),
+			num("RPMEngage", "Lock RPM", 500, 10000, 50, "rpm", "RPM held until passed"),
+			sec("CVT"),
+			num("CVTRPM", "CVT Target RPM", 1000, 15000, 50, "rpm", "RPM held at full throttle"),
+			num("CVTMaxRatio", "CVT Max Ratio", 1, 15, 0.1, "", "Highest ratio"),
+			num("CVTMinRatio", "CVT Min Ratio", 0.1, 5, 0.1, "", "Lowest ratio"),
+		}},
+		{Name = "Automatic", Rows = {
+			opt("AutoShiftMode", "Shift Mode", {"Speed", "RPM"}, "Shift on wheel speed or on RPM"),
+			opt("AutoShiftType", "Shift Type", {"Rev", "DCT"}, "Rev = wait for RPM, DCT = timed"),
+			opt("AutoShiftVers", "Shift Version", {"New", "Old"}, "Old auto-selects R or D when stopped"),
+			num("AutoUpThresh", "Upshift Point", -3000, 3000, 10, "rpm", "Relative to shift RPM"),
+			num("AutoDownThresh", "Downshift Point", -3000, 5000, 10, "rpm", "Relative to shift RPM"),
+			num("ShiftThrot", "Rev-match Throttle", 0, 100, 1, "%", "Throttle on downshifts"),
+			num("ShiftUpTime", "Upshift Time", 0, 2, 0.01, "s", "DCT upshift duration"),
+			num("ShiftDnTime", "Downshift Time", 0, 2, 0.01, "s", "DCT downshift duration"),
+		}},
+	}},
+	{Name = "Gearbox", Pages = {
+		{Name = "Ratios", Rows = {
+			num("FinalDrive", "Final Drive", 0.5, 8, 0.01, "", "Final drive ratio"),
+			num("FDMult", "Final Drive Mult", 0.1, 5, 0.01, "", "Ratio multiplier"),
+			sec("Gear ratios"),
+			RATIOS,
+		}},
+		{Name = "Speed Limiter", Rows = {
+			num("SpeedLimit", "Speed Limit", 0, 500, 1, "km/h", "0 = no limiter"),
+			num("ReverseSpeed", "Reverse Limit", 0, 300, 1, "km/h", "Max reverse speed"),
+			num("SLimitGradient", "Limiter Gradient", 0.1, 50, 0.1, "km/h", "Throttle and brake blending"),
+			bool("SLimitBrake", "Limiter Brakes", "Brake if moving too fast"),
+		}},
+	}},
+	{Name = "Drivetrain", Pages = {
+		{Name = "Layout and Diffs", Rows = {
+			opt("Config", "Drive Layout", {"FWD", "RWD", "AWD"}, "Which axles are driven"),
+			num("TorqueVector", "AWD Torque Split", -1, 1, 0.01, "", "-1 = all front, 1 = all rear"),
+			sec("Front limited slip"),
+			num("FDiffPower", "Power Lock", 0, 100, 1, "", "Lock under acceleration"),
+			num("FDiffCoast", "Coast Lock", 0, 100, 1, "", "Lock off throttle"),
+			num("FDiffPreload", "Preload", 0, 100, 1, "", "Base tightness"),
+			sec("Rear limited slip"),
+			num("RDiffPower", "Power Lock", 0, 100, 1, "", "Lock under acceleration"),
+			num("RDiffCoast", "Coast Lock", 0, 100, 1, "", "Lock off throttle"),
+			num("RDiffPreload", "Preload", 0, 100, 1, "", "Base tightness"),
+		}},
+	}},
+	{Name = "Suspension", Pages = {
+		{Name = "Settings", Rows = join(sus("F", "Front"), sus("R", "Rear"), {
+			sec("Spring visuals"),
+			bool("SpringsVisible", "Show Springs", "Render the spring constraints", SRV),
+			num("SusRadius", "Coil Radius", 0.05, 2, 0.01, "studs", "", SRV),
+			num("SusThickness", "Coil Thickness", 0.01, 0.5, 0.01, "studs", "", SRV),
+			num("SusCoilCount", "Coil Count", 1, 20, 1, "", "", SRV),
+			txt("SusColor", "Spring Color", "BrickColor name, e.g. Bright red", {server = true, validate = function(s)
+				return BrickColor.new(s).Name == s
+			end}),
+		})},
+		{Name = "Spring View", Plain = true, Build = function(f) buildSpringView(f) end},
+	}},
+	{Name = "Brakes", Pages = {
+		{Name = "Brakes and ABS", Rows = {
+			num("BrakeForce", "Brake Force", 0, 10000, 10, "kgf", "Total brake force"),
+			num("BrakeBias", "Brake Bias", 0, 1, 0.01, "", "1 = front, 0 = rear"),
+			num("PBrakeForce", "Handbrake Force", 0, 10000, 10, "kgf", ""),
+			num("PBrakeBias", "Handbrake Bias", 0, 1, 0.01, "", "1 = front, 0 = rear"),
+			num("EBrakeForce", "Engine Braking", 0, 5000, 5, "kgf", "Force at redline"),
+			bool("ExitBrake", "Brake On Exit", "Apply the handbrake when leaving"),
+			sec("ABS"),
+			bool("ABSEnabled", "ABS", "Antilock braking"),
+			num("ABSThreshold", "ABS Threshold", 0, 50, 0.5, "km/h", "Slip allowed before ABS acts"),
+			num("ABSGradient", "ABS Gradient", 0.5, 50, 0.5, "km/h", "Slip range to full reduction"),
+			num("ABSLimit", "ABS Min Torque", 0, 100, 1, "%", "Brake torque left at max reduction"),
+		}},
+	}},
+	{Name = "Assists", Pages = {
+		{Name = "TCS, ESC, CS", Rows = {
+			sec("Traction control"),
+			bool("TCSEnabled", "TCS", "Traction control"),
+			num("TCSThreshold", "TCS Threshold", 0, 50, 0.5, "km/h", "Slip allowed before TCS acts"),
+			num("TCSGradient", "TCS Gradient", 0.5, 50, 0.5, "km/h", "Slip range to full reduction"),
+			num("TCSLimit", "TCS Min Torque", 0, 100, 1, "%", "Torque left at max reduction"),
+			sec("Stability control"),
+			bool("ESCEnabled", "ESC", "Needs TCS enabled"),
+			num("ESCVector", "ESC Bias", -1, 1, 0.01, "", "-1 = front, 1 = rear"),
+			num("ESCThreshold", "ESC Threshold", 0.05, 3, 0.01, "G", "Force difference before ESC acts"),
+			num("ESCSpeed", "ESC Min Speed", 0, 200, 1, "km/h", ""),
+			num("ESCThrottle", "ESC Throttle", 0, 100, 1, "%", "Max throttle ESC may use"),
+			num("ESCBrake", "ESC Brake", 0, 100, 1, "%", "Max brake ESC may use"),
+			sec("Counter-steer"),
+			bool("CSEnabled", "Counter-steer", "Automatic counter-steer"),
+			num("CSAmt", "CS Amount", 0, 200, 1, "%", "At a full perpendicular slide"),
+			num("CSSteerThresh", "CS Steer Threshold", 0, 100, 1, "%", "Steer input before CS activates"),
+			num("CSSpeedThresh", "CS Speed Threshold", 0, 100, 1, "km/h", "Speed before CS can activate"),
+		}},
+	}},
+	{Name = "Steering", Pages = {
+		{Name = "Geometry", Rows = {
+			opt("SteeringType", "Steering Type", {"Auto", "Manual"}, "Auto calculates angles from the rack"),
+			num("SteerRatio", "Steering Ratio", 2, 40, 0.1, "", "Rack ratio (Auto)"),
+			num("LockToLock", "Lock To Lock", 0.5, 6, 0.05, "turns", "Wheel turns (Auto)"),
+			num("Ackerman", "Ackerman", 0.5, 1.3, 0.01, "", "Usually 0.7 to 1.2 (Auto)"),
+			num("SteerInner", "Inner Angle", 0, 90, 0.5, "deg", "Inside wheel (Manual)"),
+			num("SteerOuter", "Outer Angle", 0, 90, 0.5, "deg", "Outside wheel (Manual)"),
+		}},
+		{Name = "Response", Rows = {
+			num("SteerSpeed", "Steer Speed", 0.001, 0.5, 0.001, "", "Per tick, keyboard"),
+			num("ReturnSpeed", "Return Speed", 0.001, 1, 0.001, "", "Per tick, keyboard"),
+			num("ContlrSteerSpeed", "Controller Steer Speed", 0, 0.5, 0.001, "", "0 = same as keyboard"),
+			num("ContlrReturnSpeed", "Controller Return Speed", 0, 1, 0.001, "", "0 = same as keyboard"),
+			bool("MSteerUsesContlr", "Mouse Uses Controller", "Mouse steering uses controller settings"),
+			num("SteerSmoothing", "Smoothing", 0.1, 10, 0.1, "", "Lower = smoother arrival"),
+			num("MSteerExp", "Mouse Exponent", 0.1, 4, 0.05, "", ""),
+			sec("Speed sensitivity"),
+			num("SteerDecay", "Angle Decay Speed", 20, 500, 5, "km/h", "Speed of gradient cutoff"),
+			num("MinSteer", "Min Angle", 0, 100, 1, "%", "At max decay"),
+			num("SteerSpeedDecay", "Speed Decay Speed", 20, 500, 5, "km/h", "Cutoff of steering speed"),
+			num("MinSteerSpeed", "Min Steer Speed", 0, 100, 1, "%", "At max decay"),
+		}},
+		{Name = "Rear Steer", Rows = {
+			opt("FWSteer", "Four-wheel Steer", {"None", "Static", "Speed", "Both"}, "Rear steering mode"),
+			num("RSteerOuter", "Rear Outer", 0, 45, 0.5, "deg", ""),
+			num("RSteerInner", "Rear Inner", 0, 45, 0.5, "deg", ""),
+			num("RSteerSpeed", "Activation Speed", 1, 300, 1, "km/h", "Where 4WS transitions"),
+			num("RSteerDecay", "Rear Decay Speed", 20, 600, 5, "km/h", "Speed of gradient cutoff"),
+		}},
+	}},
+	{Name = "Chassis (static)", Pages = {
+		{Name = "Alignment", Rows = {
+			STATIC_NOTE,
+			num("FCamber", "Front Camber", -10, 10, 0.1, "deg", "", STATIC),
+			num("RCamber", "Rear Camber", -10, 10, 0.1, "deg", "", STATIC),
+			num("FCaster", "Front Caster", -15, 15, 0.1, "deg", "", STATIC),
+			num("RCaster", "Rear Caster", -15, 15, 0.1, "deg", "", STATIC),
+			num("FToe", "Front Toe", -5, 5, 0.05, "deg", "Negative = out", STATIC),
+			num("RToe", "Rear Toe", -5, 5, 0.05, "deg", "Positive = in", STATIC),
+			num("FWheelOffset", "Front Offset", -1, 1, 0.01, "studs", "", STATIC),
+			num("RWheelOffset", "Rear Offset", -1, 1, 0.01, "studs", "", STATIC),
+		}},
+		{Name = "Weight and CG", Rows = {
+			STATIC_NOTE,
+			num("Weight", "Total Weight", 100, 10000, 1, "kg", "Including wheels and suspension", STATIC),
+			num("WeightDist", "Weight Distribution", -50, 150, 1, "%", "0 = rear, 100 = front", STATIC),
+			num("CGHeight", "CG Height", -3, 5, 0.01, "studs", "Relative to the wheels", STATIC),
+			bool("WBVisible", "Weight Brick Visible", "", STATIC),
+			num("GravComp", "Gravity Comp", 0, 200, 1, "", "35 = default, 0 = workspace gravity", STATIC),
+			num("FWheelWeight", "Front Wheel Weight", 1, 300, 0.5, "kg", "", STATIC),
+			num("RWheelWeight", "Rear Wheel Weight", 1, 300, 0.5, "kg", "", STATIC),
+			num("AxleSize", "Axle Size", 0.1, 5, 0.1, "", "Larger = more stable", STATIC),
+			num("AxleDensity", "Axle Density", 0.01, 5, 0.01, "", "", STATIC),
+			num("CustomSuspensionDensity", "Suspension Density", 0, 5, 0.01, "", "0 = massless", STATIC),
+		}},
+	}},
+	{Name = "Input and Misc", Pages = {
+		{Name = "Controls", Rows = {
+			bool("AutoFlip", "Auto Flip", "Flip the car back upright"),
+			sec("Deadzones"),
+			num("MSteerWidth", "Mouse Steer Width", 10, 100, 1, "%", "Of screen width", {parent = "Peripherals"}),
+			num("MSteerDZone", "Mouse Deadzone", 0, 50, 1, "%", "", {parent = "Peripherals"}),
+			num("ControlLDZone", "Left Stick Deadzone", 0, 50, 1, "%", "", {parent = "Peripherals"}),
+			num("ControlRDZone", "Right Stick Deadzone", 0, 50, 1, "%", "", {parent = "Peripherals"}),
+		}},
+	}},
+	{Name = "Tune Manager", Pages = {
+		{Name = "Presets", Build = function(f) buildPresets(f) end},
+		{Name = "Export", Build = function(f) buildExport(f) end},
+	}},
+}
+
+--=============================================================================
+-- STORE: tracked values, defaults, autosave
+--=============================================================================
+local tracked, defIndex = {}, {}
+local store = {defaults = nil, values = {}, presets = {}, ui = {}}
+local STORE_ATTR = "LiveTuner_" .. (car.Name:gsub("[^%w_]", "_"))
+
+do
+	local raw = player:GetAttribute(STORE_ATTR)
+	if type(raw) == "string" then
+		local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+		if ok and type(data) == "table" then
+			if type(data.defaults) == "table" then store.defaults = data.defaults end
+			if type(data.values) == "table" then store.values = data.values end
+			if type(data.presets) == "table" then store.presets = data.presets end
+			if type(data.ui) == "table" then store.ui = data.ui end
+		end
+	end
+end
+
+local function tableOf(def) return def.parent and _Tune[def.parent] or _Tune end
+local function getVal(def)
+	local t = tableOf(def)
+	if t == nil then return nil end
+	local v = t[def.key]
+	if def.index then return v and v[def.index] end
+	return v
+end
+
+for _, cat in Categories do
+	for _, page in cat.Pages do
+		if page.Rows then
+			for _, d in expand(page.Rows) do
+				if d.kind ~= "sec" and d.kind ~= "note" and getVal(d) ~= nil then
+					local k = sk(d)
+					if not tracked[k] then
+						tracked[k] = {parent = d.parent, key = d.key, apply = d.apply or "live", server = d.server}
+					end
+					if not d.index and not defIndex[k] then defIndex[k] = d end
+				end
+			end
+		end
+	end
+end
+
+local function snapshot()
+	local s = {}
+	for k, ref in tracked do
+		local t = ref.parent and _Tune[ref.parent] or _Tune
+		s[k] = deepcopy(t[ref.key])
+	end
+	return s
+end
+
+do
+	local now = snapshot()
+	if not store.defaults then
+		store.defaults = deepcopy(now)
+	else
+		for k, v in now do
+			if store.defaults[k] == nil then store.defaults[k] = deepcopy(v) end
+		end
+	end
+end
+
+local function defaultOf(def)
+	local d = store.defaults[sk(def)]
+	if def.index then return d and d[def.index] end
+	return d
+end
+
+local lastSaved = nil
+local function saveStore()
+	store.values = snapshot()
+	local ok, raw = pcall(HttpService.JSONEncode, HttpService, {
+		defaults = store.defaults, values = store.values, presets = store.presets, ui = store.ui})
+	if ok then
+		player:SetAttribute(STORE_ATTR, raw)
+		lastSaved = os.date("%H:%M:%S")
+		if StatusLabel then
+			StatusLabel.Text = "Saved " .. lastSaved
+			StatusLabel.TextColor3 = C.good
+		end
+	end
+end
+
+local dirty = false
+local function markDirty()
+	if StatusLabel then
+		StatusLabel.Text = "Saving..."
+		StatusLabel.TextColor3 = C.warn
+	end
+	if dirty then return end
+	dirty = true
+	task.delay(0.25, function()
+		dirty = false
+		saveStore()
+	end)
+end
+
+-- Remote batching (limits server traffic while dragging sliders)
+local pendingRemote = {}
+local function queueRemote(key, value, index)
+	pendingRemote[key .. ":" .. tostring(index)] = {key = key, value = value, index = index}
+end
+local function flushRemote()
+	if not liveTuneRemote or not next(pendingRemote) then return end
+	local batch = pendingRemote
+	pendingRemote = {}
+	for _, e in batch do liveTuneRemote:FireServer(e.key, e.value, e.index) end
+end
+task.spawn(function()
+	while true do
+		task.wait(0.1)
+		flushRemote()
+	end
+end)
+
+local function pushLive(key, apply, server, parent, value, index)
+	if apply == "static" or parent then return end
+	liveTuneEvent:Fire(key, value, index)
+	if server then queueRemote(key, value, index) end
+end
+
+-- Write saved values into _Tune and tell Drive/server about differences
+local function applyValues(values)
+	for k, ref in tracked do
+		local saved = values[k]
+		if saved ~= nil then
+			local t = ref.parent and _Tune[ref.parent] or _Tune
+			local cur = t[ref.key]
+			if type(saved) == type(cur) then
+				if type(saved) == "table" then
+					for i, v in saved do
+						if type(v) == type(cur[i]) and not deepEqual(v, cur[i]) then
+							cur[i] = v
+							pushLive(ref.key, ref.apply, ref.server, ref.parent, v, i)
+						end
+					end
+				elseif not deepEqual(saved, cur) then
+					t[ref.key] = saved
+					pushLive(ref.key, ref.apply, ref.server, ref.parent, saved, nil)
+				end
+			end
+		end
+	end
+end
+
+-- Re-send every non-default live value (Drive may not have been listening yet)
+local function pushAllLive()
+	for k, ref in tracked do
+		if ref.apply ~= "static" and not ref.parent then
+			local cur = _Tune[ref.key]
+			local dv = store.defaults[k]
+			if type(cur) == "table" then
+				for i, v in cur do
+					if not deepEqual(v, dv and dv[i]) then pushLive(ref.key, ref.apply, ref.server, nil, v, i) end
+				end
+			elseif not deepEqual(cur, dv) then
+				pushLive(ref.key, ref.apply, ref.server, nil, cur, nil)
+			end
+		end
+	end
+	flushRemote()
+end
+
+applyValues(store.values)
+
+--=============================================================================
+-- GUI SHELL
+--=============================================================================
+local Gui = New("ScreenGui", {Name = "LiveTunerGUI", ResetOnSpawn = false, DisplayOrder = 50,
+	IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = PlayerGui})
+New("ObjectValue", {Name = "TunedCar", Value = car, Parent = Gui})
+
+local Root = New("Frame", {Name = "Root", Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1,
+	Position = UDim2.new(0.5, store.ui.px or 0, 0.5, store.ui.py or 0), Parent = Gui})
+local Main = New("Frame", {Name = "Main", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(0, 0),
+	Size = UDim2.fromOffset(880, 560), BackgroundColor3 = C.bg, BorderSizePixel = 0, Parent = Root})
+corner(Main, 12)
+stroke(Main, C.stroke, 1.5)
+local UIScaleObj = New("UIScale", {Parent = Main})
+
+local function applyScale()
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local fit = math.min(1, vp.X / 900, vp.Y / 580)
+	UIScaleObj.Scale = fit * (store.ui.scale or 1)
+end
+applyScale()
+if workspace.CurrentCamera then
+	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(applyScale)
+end
+
+-- Header
+local Header = New("Frame", {Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Parent = Main})
+New("TextLabel", {Position = UDim2.fromOffset(16, 0), Size = UDim2.new(0, 400, 1, 0), BackgroundTransparency = 1,
+	RichText = true, Font = Enum.Font.GothamBlack, TextSize = 15, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+	Text = 'LIVE TUNER   <font color="#96969f" size="12">' .. car.Name .. '</font>', Parent = Header})
+StatusLabel = New("TextLabel", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -168, 0.5, 0),
+	Size = UDim2.fromOffset(200, 20), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11,
+	TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Right, Text = lastSaved and ("Saved " .. lastSaved) or "Auto-save on", Parent = Header})
+
+local function button(parent, text, w, h, color, cb)
+	local b = New("TextButton", {Size = UDim2.fromOffset(w, h), BackgroundColor3 = color or C.panel2, Text = text,
+		Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.text, AutoButtonColor = true, BorderSizePixel = 0, Parent = parent})
+	corner(b, 6)
+	if cb then b.MouseButton1Click:Connect(cb) end
+	return b
+end
+
+local HideBtn = button(Header, "HIDE  \\", 70, 26, C.panel2)
+HideBtn.AnchorPoint = Vector2.new(1, 0.5)
+HideBtn.Position = UDim2.new(1, -12, 0.5, 0)
+local ScalePlus = button(Header, "A+", 30, 26, C.panel2, function()
+	store.ui.scale = math.clamp((store.ui.scale or 1) + 0.1, 0.6, 1.5); applyScale(); markDirty()
+end)
+ScalePlus.AnchorPoint = Vector2.new(1, 0.5)
+ScalePlus.Position = UDim2.new(1, -88, 0.5, 0)
+local ScaleMinus = button(Header, "A-", 30, 26, C.panel2, function()
+	store.ui.scale = math.clamp((store.ui.scale or 1) - 0.1, 0.6, 1.5); applyScale(); markDirty()
+end)
+ScaleMinus.AnchorPoint = Vector2.new(1, 0.5)
+ScaleMinus.Position = UDim2.new(1, -124, 0.5, 0)
+
+local OpenBtn = button(Gui, "TUNE", 64, 28, C.accent)
+OpenBtn.TextColor3 = C.bg
+OpenBtn.AnchorPoint = Vector2.new(0, 0.5)
+OpenBtn.Position = UDim2.new(0, 10, 0.5, 0)
+OpenBtn.Visible = false
+
+local function setVisible(v)
+	Main.Visible = v
+	OpenBtn.Visible = not v
+end
+HideBtn.MouseButton1Click:Connect(function() setVisible(false) end)
+OpenBtn.MouseButton1Click:Connect(function() setVisible(true) end)
+UIS.InputBegan:Connect(function(input, gp)
+	if gp then return end
+	if input.KeyCode == Enum.KeyCode.BackSlash then setVisible(not Main.Visible) end
+end)
+
+-- Dragging
+do
+	local dragging, dragStart, startPos = false, nil, nil
+	Header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = Root.Position
+		end
+	end)
+	UIS.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			Root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UIS.InputEnded:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			store.ui.px, store.ui.py = Root.Position.X.Offset, Root.Position.Y.Offset
+			markDirty()
+		end
+	end)
+end
+
+-- Global slider drag handler (one connection for every slider)
+local activeDrag = nil
+UIS.InputChanged:Connect(function(i)
+	if activeDrag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+		activeDrag(i.Position.X)
+	end
+end)
+UIS.InputEnded:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		activeDrag = nil
+	end
+end)
+
+-- Sidebar
+local Sidebar = New("Frame", {Position = UDim2.fromOffset(10, 54), Size = UDim2.new(0, 150, 1, -64),
+	BackgroundColor3 = C.panel, BorderSizePixel = 0, Parent = Main})
+corner(Sidebar, 8)
+local SearchBox = New("TextBox", {Position = UDim2.fromOffset(8, 8), Size = UDim2.new(1, -16, 0, 28), BackgroundColor3 = C.bg,
+	PlaceholderText = "Search settings...", PlaceholderColor3 = C.sub, Text = "", ClearTextOnFocus = false,
+	Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, Parent = Sidebar})
+corner(SearchBox, 6)
+New("UIPadding", {PaddingLeft = UDim.new(0, 8), Parent = SearchBox})
+local CatList = New("ScrollingFrame", {Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -48), BackgroundTransparency = 1,
+	BorderSizePixel = 0, ScrollBarThickness = 2, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Parent = Sidebar})
+New("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = CatList})
+New("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), Parent = CatList})
+
+-- Content
+local Content = New("Frame", {Position = UDim2.fromOffset(170, 54), Size = UDim2.new(1, -180, 1, -64), BackgroundTransparency = 1, Parent = Main})
+local TabBar = New("Frame", {Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Parent = Content})
+New("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = TabBar})
+local PageArea = New("Frame", {Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 1, -36), BackgroundTransparency = 1,
+	ClipsDescendants = true, Parent = Content})
+
+local function newScroll(parent)
+	local f = New("ScrollingFrame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+		ScrollBarImageColor3 = C.stroke, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
+		ScrollingDirection = Enum.ScrollingDirection.Y, Visible = false, Parent = parent})
+	New("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = f})
+	New("UIPadding", {PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 12), Parent = f})
+	return f
+end
+
+--=============================================================================
+-- ROW FACTORY
+--=============================================================================
+local bindings, dynRows = {}, {}
+
+local function bind(def, row, fn)
+	local k = sk(def) .. (def.index and (":" .. def.index) or "")
+	bindings[k] = bindings[k] or {}
+	table.insert(bindings[k], {row = row, fn = fn})
+end
+local function runList(list)
+	for i = #list, 1, -1 do
+		local e = list[i]
+		if e.row.Parent then e.fn() else table.remove(list, i) end
+	end
+end
+local function refreshBinding(def)
+	local list = bindings[sk(def) .. (def.index and (":" .. def.index) or "")]
+	if list then runList(list) end
+end
+local function refreshAll()
+	for _, list in bindings do runList(list) end
+end
+
+local function setValue(def, value)
+	if def.index then
+		_Tune[def.key][def.index] = value
+	else
+		tableOf(def)[def.key] = value
+	end
+	pushLive(def.key, def.apply, def.server, def.parent, value, def.index)
+	markDirty()
+	refreshBinding(def)
+	runList(dynRows)
+end
+
+local function makeRow(def, parent, compact, ctx)
+	def._dec = def._dec or (def.step and decimalsOf(def.step) or 0)
+	local H = compact and 30 or 50
+	local row = New("Frame", {Size = UDim2.new(1, -8, 0, H), BackgroundColor3 = C.panel2, BorderSizePixel = 0, Parent = parent})
+	corner(row, 6)
+	local modBar = New("Frame", {Size = UDim2.new(0, 3, 1, -12), Position = UDim2.fromOffset(0, 6), BackgroundColor3 = C.warn,
+		BorderSizePixel = 0, Visible = false, Parent = row})
+	corner(modBar, 2)
+
+	local labelText = def.label
+	if def.apply == "static" then labelText ..= '  <font size="9" color="#a78bfa">STATIC</font>' end
+	if ctx then labelText ..= '  <font size="9" color="#71717a">' .. ctx .. '</font>' end
+	New("TextLabel", {BackgroundTransparency = 1, RichText = true, Text = labelText, Font = Enum.Font.GothamMedium,
+		TextSize = compact and 11 or 13, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, Position = UDim2.new(0, 12, 0, compact and 0 or 7),
+		Size = UDim2.fromOffset(compact and 84 or 320, compact and 30 or 16), Parent = row})
+	local desc
+	if not compact then
+		desc = New("TextLabel", {BackgroundTransparency = 1, Text = def.desc or "", Font = Enum.Font.Gotham, TextSize = 10,
+			TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+			TextTruncate = Enum.TextTruncate.AtEnd, Position = UDim2.fromOffset(12, 26), Size = UDim2.fromOffset(320, 16), Parent = row})
+	end
+
+	local resetBtn
+	if not compact then
+		resetBtn = button(row, "RESET", 36, 18, C.bg, function()
+			local d = defaultOf(def)
+			if d ~= nil then setValue(def, deepcopy(d)) end
+		end)
+		resetBtn.AnchorPoint = Vector2.new(1, 0.5)
+		resetBtn.Position = UDim2.new(1, -8, 0.5, 0)
+		resetBtn.TextSize = 8
+		resetBtn.TextColor3 = C.warn
+		resetBtn.Visible = false
+	end
+
+	local setCtl
+	if def.kind == "number" then
+		local dec = def._dec
+		local boxEnd = compact and -6 or -86
+		local box = New("TextBox", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, boxEnd, 0.5, 0),
+			Size = UDim2.fromOffset(compact and 54 or 66, 22), BackgroundColor3 = C.bg, Font = Enum.Font.Code, TextSize = 12,
+			TextColor3 = C.accent, ClearTextOnFocus = false, Text = "", Parent = row})
+		corner(box, 4)
+		stroke(box, C.stroke, 1)
+		if not compact then
+			New("TextLabel", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -46, 0.5, 0), Size = UDim2.fromOffset(38, 16),
+				BackgroundTransparency = 1, Text = def.unit, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.sub,
+				TextXAlignment = Enum.TextXAlignment.Left, Parent = row})
+		end
+		local hit = New("TextButton", {Text = "", BackgroundTransparency = 1, AutoButtonColor = false, Parent = row,
+			AnchorPoint = compact and Vector2.new(0, 0.5) or Vector2.new(1, 0.5),
+			Position = compact and UDim2.new(0, 92, 0.5, 0) or UDim2.new(1, -160, 0.5, 0),
+			Size = compact and UDim2.new(1, -158, 0, 22) or UDim2.fromOffset(190, 22)})
+		local track = New("Frame", {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(1, 0, 0, 4),
+			BackgroundColor3 = C.bg, BorderSizePixel = 0, Parent = hit})
+		corner(track, 2)
+		local fill = New("Frame", {Size = UDim2.fromScale(0, 1), BackgroundColor3 = C.accent, BorderSizePixel = 0, Parent = track})
+		corner(fill, 2)
+		local knob = New("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(12, 12), Position = UDim2.fromScale(0, 0.5),
+			BackgroundColor3 = C.text, BorderSizePixel = 0, Parent = track})
+		corner(knob, 6)
+
+		local function fromX(x)
+			local w = hit.AbsoluteSize.X
+			if w <= 0 then return end
+			local rel = math.clamp((x - hit.AbsolutePosition.X) / w, 0, 1)
+			setValue(def, math.clamp(snap(def.min + rel * (def.max - def.min), def.step, dec), def.min, def.max))
+		end
+		hit.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				activeDrag = fromX
+				fromX(i.Position.X)
+			end
+		end)
+		box.FocusLost:Connect(function()
+			local n = tonumber(box.Text)
+			if n then
+				if def.step >= 1 then n = snap(n, def.step, 0) end
+				setValue(def, math.clamp(n, def.min, def.max))
+			else
+				refreshBinding(def)
+			end
+		end)
+		setCtl = function(v)
+			box.Text = fmtNum(v, math.max(dec, 2))
+			local rel = math.clamp((v - def.min) / (def.max - def.min), 0, 1)
+			fill.Size = UDim2.fromScale(rel, 1)
+			knob.Position = UDim2.fromScale(rel, 0.5)
+			fill.BackgroundColor3 = (v < def.min or v > def.max) and C.warn or C.accent
+		end
+
+	elseif def.kind == "bool" then
+		local sw = New("TextButton", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -52, 0.5, 0), Size = UDim2.fromOffset(44, 22),
+			Text = "", AutoButtonColor = false, BackgroundColor3 = C.bg, BorderSizePixel = 0, Parent = row})
+		corner(sw, 11)
+		local knob = New("Frame", {AnchorPoint = Vector2.new(0, 0.5), Size = UDim2.fromOffset(16, 16), Position = UDim2.new(0, 3, 0.5, 0),
+			BackgroundColor3 = C.text, BorderSizePixel = 0, Parent = sw})
+		corner(knob, 8)
+		sw.MouseButton1Click:Connect(function() setValue(def, not getVal(def)) end)
+		setCtl = function(v)
+			sw.BackgroundColor3 = v and C.accent or C.stroke
+			knob.Position = v and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+		end
+
+	elseif def.kind == "option" then
+		local widths, total = {}, 0
+		for i, o in def.options do
+			widths[i] = #o * 6.5 + 18
+			total += widths[i]
+		end
+		local holder = New("Frame", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -52, 0.5, 0), Size = UDim2.fromOffset(total, 24),
+			BackgroundColor3 = C.bg, BorderSizePixel = 0, Parent = row})
+		corner(holder, 6)
+		local btns, x = {}, 0
+		for i, o in def.options do
+			local b = New("TextButton", {Position = UDim2.fromOffset(x, 0), Size = UDim2.fromOffset(widths[i], 24), BorderSizePixel = 0,
+				BackgroundColor3 = C.accent, BackgroundTransparency = 1, Text = o, Font = Enum.Font.GothamMedium, TextSize = 10,
+				TextColor3 = C.sub, AutoButtonColor = false, Parent = holder})
+			corner(b, 6)
+			b.MouseButton1Click:Connect(function() setValue(def, o) end)
+			btns[o] = b
+			x += widths[i]
+		end
+		setCtl = function(v)
+			for o, b in btns do
+				local on = (o == v)
+				b.BackgroundTransparency = on and 0 or 1
+				b.TextColor3 = on and C.bg or C.sub
+			end
+		end
+
+	elseif def.kind == "text" then
+		local box = New("TextBox", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -52, 0.5, 0), Size = UDim2.fromOffset(170, 22),
+			BackgroundColor3 = C.bg, Font = Enum.Font.Code, TextSize = 12, TextColor3 = C.accent, ClearTextOnFocus = false, Text = "", Parent = row})
+		corner(box, 4)
+		stroke(box, C.stroke, 1)
+		box.FocusLost:Connect(function()
+			local s = box.Text
+			if s ~= "" and (not def.validate or def.validate(s)) then setValue(def, s) else refreshBinding(def) end
+		end)
+		setCtl = function(v) box.Text = tostring(v) end
+	end
+
+	local function refresh()
+		local v = getVal(def)
+		if v == nil then return end
+		setCtl(v)
+		local dv = defaultOf(def)
+		local mod = dv ~= nil and not deepEqual(v, dv)
+		modBar.Visible = mod
+		if resetBtn then resetBtn.Visible = mod end
+		if desc then
+			local msg = def.check and def.check(v)
+			if msg then
+				desc.Text = msg
+				desc.TextColor3 = C.bad
+			else
+				desc.Text = def.descFn and def.descFn(def, v) or (def.desc or "")
+				desc.TextColor3 = C.sub
+			end
+		end
+	end
+	bind(def, row, refresh)
+	if def.descFn then table.insert(dynRows, {row = row, fn = refresh}) end
+	refresh()
+	return row
+end
+
+local function buildRows(f, rows)
+	for _, d in expand(rows) do
+		if d.kind == "sec" then
+			New("TextLabel", {Size = UDim2.new(1, -8, 0, 26), BackgroundTransparency = 1, Text = "   " .. string.upper(d.label),
+				Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.accent, TextXAlignment = Enum.TextXAlignment.Left, Parent = f})
+		elseif d.kind == "note" then
+			local n = New("TextLabel", {Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.panel,
+				BorderSizePixel = 0, Text = d.label, TextWrapped = true, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.static,
+				TextXAlignment = Enum.TextXAlignment.Left, Parent = f})
+			corner(n, 6)
+			New("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), Parent = n})
+		elseif getVal(d) ~= nil then
+			makeRow(d, f)
+		end
+	end
+end
+
+--=============================================================================
+-- NAVIGATION
+--=============================================================================
+local pageFrames = {}
+local SearchPage = newScroll(PageArea)
+local currentCat, currentPage
+local catButtons, tabButtons = {}, {}
+local searching = false
+
+local function getPageFrame(cat, page)
+	local id = cat.Name .. "/" .. page.Name
+	if pageFrames[id] then return pageFrames[id] end
+	local f
+	if page.Build then
+		if page.Plain then
+			f = New("Frame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false, Parent = PageArea})
+		else
+			f = newScroll(PageArea)
+		end
+		page.Build(f)
+	else
+		f = newScroll(PageArea)
+		buildRows(f, page.Rows)
+	end
+	pageFrames[id] = f
+	return f
+end
+
+local function styleNav()
+	for name, b in catButtons do
+		local on = currentCat and currentCat.Name == name and not searching
+		b.BackgroundColor3 = on and C.accent or C.panel2
+		b.TextColor3 = on and C.bg or C.text
+	end
+	for name, b in tabButtons do
+		local on = currentPage and currentPage.Name == name and not searching
+		b.BackgroundColor3 = on and C.accent or C.panel2
+		b.TextColor3 = on and C.bg or C.sub
+	end
+end
+
+local function showPage(cat, page)
+	for _, f in pageFrames do f.Visible = false end
+	SearchPage.Visible = false
+	getPageFrame(cat, page).Visible = true
+	currentCat, currentPage = cat, page
+	store.ui.cat, store.ui.page = cat.Name, page.Name
+	styleNav()
+	markDirty()
+end
+
+local function showCategory(cat, pageName)
+	for _, c in TabBar:GetChildren() do
+		if c:IsA("GuiObject") then c:Destroy() end
+	end
+	tabButtons = {}
+	local multi = #cat.Pages > 1
+	TabBar.Visible = multi
+	PageArea.Position = multi and UDim2.fromOffset(0, 36) or UDim2.fromOffset(0, 0)
+	PageArea.Size = multi and UDim2.new(1, 0, 1, -36) or UDim2.fromScale(1, 1)
+	local target = cat.Pages[1]
+	for i, p in cat.Pages do
+		if p.Name == pageName then target = p end
+		if multi then
+			local b = button(TabBar, p.Name, #p.Name * 7 + 26, 26, C.panel2, function()
+				searching = false
+				showPage(cat, p)
+			end)
+			b.LayoutOrder = i
+			b.Font = Enum.Font.GothamMedium
+			tabButtons[p.Name] = b
+		end
+	end
+	showPage(cat, target)
+end
+
+for i, cat in Categories do
+	if cat.Name == "Tune Manager" then
+		New("Frame", {Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.stroke, BorderSizePixel = 0, LayoutOrder = i * 2 - 1, Parent = CatList})
+	end
+	local b = button(CatList, cat.Name, 134, 30, C.panel2, function()
+		searching = false
+		SearchBox.Text = ""
+		showCategory(cat)
+	end)
+	b.LayoutOrder = i * 2
+	b.TextXAlignment = Enum.TextXAlignment.Left
+	b.Font = Enum.Font.GothamMedium
+	b.TextSize = 12
+	New("UIPadding", {PaddingLeft = UDim.new(0, 10), Parent = b})
+	catButtons[cat.Name] = b
+end
+
+-- Search
+local allDefs
+local function runSearch(q)
+	q = string.lower(q)
+	if q == "" then
+		if searching then
+			searching = false
+			showCategory(currentCat, currentPage and currentPage.Name)
+		end
+		return
+	end
+	if not allDefs then
+		allDefs = {}
+		for _, cat in Categories do
+			for _, page in cat.Pages do
+				if page.Rows then
+					for _, d in expand(page.Rows) do
+						if d.kind ~= "sec" and d.kind ~= "note" and getVal(d) ~= nil then
+							table.insert(allDefs, {def = d, ctx = cat.Name .. " / " .. page.Name})
+						end
+					end
+				end
+			end
+		end
+	end
+	searching = true
+	for _, f in pageFrames do f.Visible = false end
+	for _, c in SearchPage:GetChildren() do
+		if c:IsA("GuiObject") then c:Destroy() end
+	end
+	SearchPage.Visible = true
+	TabBar.Visible = false
+	PageArea.Position = UDim2.fromOffset(0, 0)
+	PageArea.Size = UDim2.fromScale(1, 1)
+	local count = 0
+	for _, e in allDefs do
+		local hay = string.lower(e.def.label .. " " .. e.def.key .. " " .. (e.def.desc or ""))
+		if string.find(hay, q, 1, true) then
+			count += 1
+			if count <= 40 then makeRow(e.def, SearchPage, false, e.ctx) end
+		end
+	end
+	if count == 0 then
+		New("TextLabel", {Size = UDim2.new(1, -8, 0, 40), BackgroundTransparency = 1, Text = "No settings match \"" .. q .. "\"",
+			Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = C.sub, Parent = SearchPage})
+	end
+	styleNav()
+end
+local searchToken = 0
+SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	searchToken += 1
+	local t = searchToken
+	task.delay(0.2, function()
+		if t == searchToken then runSearch(SearchBox.Text) end
+	end)
+end)
+
+--=============================================================================
+-- PAGE: SPRING VIEW
+--=============================================================================
+buildSpringView = function(root)
+	local PW, PH = 200, 410
+	local TOP = 40
+
+	local names = {}
+	for _, n in {"FL", "FR", "RL", "RR", "F", "R"} do
+		if car.Wheels:FindFirstChild(n) then table.insert(names, n) end
+	end
+	local selected = names[1]
+	local sp, sway
+	local lastLen, vel = nil, 0
+	local peakMax, peakMin = nil, nil
+
+	local function params(name)
+		local p = string.find(name, "F") and "F" or "R"
+		return {
+			front = p == "F",
+			k = _Tune[p .. "SusStiffness"] or 0, c = _Tune[p .. "SusDamping"] or 0, sway = _Tune[p .. "SwayBar"] or 0,
+			L = _Tune[p .. "SusLength"] or 1, pre = _Tune[p .. "PreCompress"] or 0,
+			ext = _Tune[p .. "ExtensionLim"] or 0, comp = _Tune[p .. "CompressLim"] or 0,
+		}
+	end
+	local function geom(P)
+		local g = {base = P.L, free = P.L + P.pre, maxL = P.L + P.ext, minL = math.max(P.L - P.comp, 0.01)}
+		local sprung = math.max(_Tune.Weight - 2 * _Tune.FWheelWeight - 2 * _Tune.RWheelWeight, 1)
+		local share = P.front and (_Tune.WeightDist / 100) or (1 - _Tune.WeightDist / 100)
+		g.corner = sprung * share / 2                        -- kg on this spring
+		g.sagMM = P.k > 0 and (g.corner / P.k) or 0          -- kgf / (kgf/mm) = mm
+		g.rest = math.max(g.free - g.sagMM / MM, 0)
+		return g
+	end
+
+	-- wheel selector
+	local selBtns = {}
+	local qF, qR
+	local function select(name)
+		selected = name
+		sp, sway = nil, nil
+		lastLen, vel, peakMax, peakMin = nil, 0, nil, nil
+		for n, b in selBtns do
+			b.BackgroundColor3 = (n == name) and C.accent or C.panel2
+			b.TextColor3 = (n == name) and C.bg or C.text
+		end
+		local P = params(name)
+		if qF then qF.Visible = P.front end
+		if qR then qR.Visible = not P.front end
+	end
+	for i, n in names do
+		local b = button(root, n, 54, 28, C.panel2, function() select(n) end)
+		b.Position = UDim2.fromOffset((i - 1) * 60, 0)
+		selBtns[n] = b
+	end
+	local resetPk = button(root, "RESET PEAKS", 96, 28, C.panel2, function() peakMax, peakMin = nil, nil end)
+	resetPk.Position = UDim2.fromOffset(#names * 60 + 6, 0)
+
+	-- drawing helpers
+	local function setLine(f, x1, y1, x2, y2, th)
+		local dx, dy = x2 - x1, y2 - y1
+		f.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy) + th * 0.5, th)
+		f.Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2)
+		f.Rotation = math.deg(math.atan2(dy, dx))
+	end
+
+	local function makePanel(x, title)
+		local p = New("Frame", {Position = UDim2.fromOffset(x, 36), Size = UDim2.fromOffset(PW, PH), BackgroundColor3 = C.panel2,
+			BorderSizePixel = 0, ClipsDescendants = true, Parent = root})
+		corner(p, 8)
+		New("TextLabel", {Position = UDim2.fromOffset(10, 6), Size = UDim2.new(1, -20, 0, 16), BackgroundTransparency = 1, Text = title,
+			Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, Parent = p})
+		return p
+	end
+
+	local MARKERS = {{"MAX", C.bad}, {"FREE", C.warn}, {"BASE", C.sub}, {"MIN", C.bad}, {"REST", C.good}}
+	local function createDrawer(panel, isLive)
+		local d = {panel = panel, segs = {}, markers = {}}
+		d.band = New("Frame", {BackgroundColor3 = C.accent, BackgroundTransparency = 0.88, BorderSizePixel = 0, Parent = panel})
+		d.mount = New("Frame", {BackgroundColor3 = C.sub, BorderSizePixel = 0, Parent = panel})
+		d.hub = New("Frame", {AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = C.sub, BorderSizePixel = 0, Parent = panel})
+		d.tube = New("Frame", {BackgroundColor3 = Color3.fromRGB(88, 88, 100), BorderSizePixel = 0, Parent = panel})
+		corner(d.tube, 2)
+		d.rod = New("Frame", {BackgroundColor3 = Color3.fromRGB(205, 205, 215), BorderSizePixel = 0, Parent = panel})
+		for _, m in MARKERS do
+			local line = New("Frame", {AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = m[2], BackgroundTransparency = isLive and 0.6 or 0.2,
+				BorderSizePixel = 0, Size = UDim2.fromOffset(130, 1), Parent = panel})
+			local lab = New("TextLabel", {BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 9, TextColor3 = m[2],
+				TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.fromOffset(58, 12), Parent = panel})
+			d.markers[m[1]] = {line = line, label = lab}
+		end
+		if isLive then
+			d.now = New("Frame", {AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = C.text, BorderSizePixel = 0, Size = UDim2.fromOffset(130, 1), Parent = panel})
+			d.nowLabel = New("TextLabel", {BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.text,
+				TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.fromOffset(52, 12), Parent = panel})
+			d.pkMax = New("Frame", {AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = C.text, BorderSizePixel = 0, Size = UDim2.fromOffset(12, 2), Parent = panel})
+			d.pkMin = New("Frame", {AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = C.text, BorderSizePixel = 0, Size = UDim2.fromOffset(12, 2), Parent = panel})
+		end
+		return d
+	end
+
+	local function getSeg(d, i)
+		local s = d.segs[i]
+		if not s then
+			s = New("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, Parent = d.panel})
+			d.segs[i] = s
+		end
+		return s
+	end
+
+	local function updateDrawer(d, g, scale, len, color)
+		local function Y(l) return TOP + l * scale end
+		d.band.Position = UDim2.fromOffset(10, Y(g.minL))
+		d.band.Size = UDim2.fromOffset(130, math.max(Y(g.maxL) - Y(g.minL), 1))
+		d.mount.Position = UDim2.fromOffset(40, TOP - 4)
+		d.mount.Size = UDim2.fromOffset(90, 4)
+
+		local items = {{"MAX", g.maxL}, {"FREE", g.free}, {"BASE", g.base}, {"MIN", g.minL}, {"REST", g.rest}}
+		table.sort(items, function(a, b) return a[2] < b[2] end)
+		local lastY = -100
+		for _, it in items do
+			local m = d.markers[it[1]]
+			local y = Y(it[2])
+			m.line.Position = UDim2.fromOffset(10, y)
+			local ly = math.max(y, lastY + 11)
+			lastY = ly
+			m.label.Position = UDim2.fromOffset(143, ly - 6)
+			m.label.Text = string.format("%s %.0fmm", it[1], it[2] * MM)
+		end
+
+		-- spring zig-zag
+		local lenPx = len * scale
+		local cx, wd = 108, 34
+		local coils = math.clamp(math.floor(_Tune.SusCoilCount or 6), 2, 14)
+		local stub = math.min(lenPx * 0.12, 14)
+		local n = coils * 2
+		local span = lenPx - 2 * stub
+		local pts = {Vector2.new(cx, TOP), Vector2.new(cx, TOP + stub)}
+		for i = 1, n do
+			local t = (i - 0.5) / n
+			table.insert(pts, Vector2.new(cx + ((i % 2 == 1) and -wd / 2 or wd / 2), TOP + stub + t * span))
+		end
+		table.insert(pts, Vector2.new(cx, TOP + lenPx - stub))
+		table.insert(pts, Vector2.new(cx, TOP + lenPx))
+		for i = 1, #pts - 1 do
+			local s = getSeg(d, i)
+			s.Visible = true
+			s.BackgroundColor3 = color
+			setLine(s, pts[i].X, pts[i].Y, pts[i + 1].X, pts[i + 1].Y, 2.5)
+		end
+		for i = #pts, #d.segs do d.segs[i].Visible = false end
+
+		-- hub and damper
+		d.hub.Position = UDim2.fromOffset(40, TOP + lenPx)
+		d.hub.Size = UDim2.fromOffset(90, 5)
+		local tubeH = math.max(g.minL * scale * 0.55, 10)
+		d.tube.Position = UDim2.fromOffset(53, TOP + lenPx - tubeH)
+		d.tube.Size = UDim2.fromOffset(14, tubeH)
+		d.rod.Position = UDim2.fromOffset(58, TOP)
+		d.rod.Size = UDim2.fromOffset(4, math.max(lenPx - tubeH * 0.65, 2))
+	end
+
+	local designPanel = makePanel(0, "SETTINGS (from Tune)")
+	local livePanel = makePanel(206, "LIVE (actual spring)")
+	local design = createDrawer(designPanel, false)
+	local live = createDrawer(livePanel, true)
+
+	-- right column
+	local col = New("ScrollingFrame", {Position = UDim2.fromOffset(412, 36), Size = UDim2.fromOffset(288, PH), BackgroundTransparency = 1,
+		BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Parent = root})
+	New("UIListLayout", {Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = col})
+	New("UIPadding", {PaddingLeft = UDim.new(0, 4), PaddingBottom = UDim.new(0, 10), Parent = col})
+	local o = 0
+	local function nx() o += 1 return o end
+	local function head(text)
+		New("TextLabel", {Size = UDim2.new(1, -8, 0, 22), BackgroundTransparency = 1, LayoutOrder = nx(), Text = text, Font = Enum.Font.GothamBold,
+			TextSize = 10, TextColor3 = C.accent, TextXAlignment = Enum.TextXAlignment.Left, Parent = col})
+	end
+	local function kv(key)
+		local f = New("Frame", {Size = UDim2.new(1, -8, 0, 16), BackgroundTransparency = 1, LayoutOrder = nx(), Parent = col})
+		New("TextLabel", {Size = UDim2.fromScale(0.42, 1), BackgroundTransparency = 1, Text = key, Font = Enum.Font.Gotham, TextSize = 11,
+			TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, Parent = f})
+		return New("TextLabel", {Position = UDim2.fromScale(0.42, 0), Size = UDim2.fromScale(0.58, 1), BackgroundTransparency = 1, Text = "-",
+			Font = Enum.Font.Code, TextSize = 11, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, Parent = f})
+	end
+
+	head("SETTINGS (from Tune)")
+	local vStiff, vDamp, vSway = kv("Stiffness"), kv("Damping"), kv("Sway bar")
+	local vBase, vFree, vMax, vMin = kv("Base length"), kv("Free length"), kv("Max (rebound)"), kv("Min (bump stop)")
+	local vExt, vComp, vStroke = kv("Ext. travel"), kv("Comp. travel"), kv("Damper stroke")
+	local vRest, vFreq, vZeta = kv("Static ride (est)"), kv("Ride freq (est)"), kv("Damp. ratio (est)")
+	head("LIVE")
+	local vState, vNow = kv("State"), kv("Length now")
+	local barRow = New("Frame", {Size = UDim2.new(1, -8, 0, 14), BackgroundTransparency = 1, LayoutOrder = nx(), Parent = col})
+	local barBG = New("Frame", {Size = UDim2.new(1, 0, 0, 8), Position = UDim2.fromOffset(0, 3), BackgroundColor3 = C.bg, BorderSizePixel = 0, Parent = barRow})
+	corner(barBG, 4)
+	local barFill = New("Frame", {Size = UDim2.fromScale(0, 1), BackgroundColor3 = C.good, BorderSizePixel = 0, Parent = barBG})
+	corner(barFill, 4)
+	local vComprPct, vLoad = kv("Compression"), kv("Spring load")
+	local vVel, vDForce = kv("Damper speed"), kv("Damper force")
+	local vPkExt, vPkComp = kv("Peak extension"), kv("Peak compression")
+
+	head("QUICK EDIT (selected axle)")
+	local function quickGroup(p)
+		local g = New("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+			LayoutOrder = nx(), Visible = false, Parent = col})
+		New("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = g})
+		for _, e in {{"SusStiffness", "Stiffness"}, {"SusDamping", "Damping"}, {"SwayBar", "Sway bar"}, {"SusLength", "Base len"},
+			{"PreCompress", "Preload"}, {"ExtensionLim", "Ext limit"}, {"CompressLim", "Comp limit"}} do
+			local src = defIndex[p .. e[1]]
+			if src then
+				local d = table.clone(src)
+				d.label = e[2]
+				d.desc = ""
+				makeRow(d, g, true)
+			end
+		end
+		return g
+	end
+	qF, qR = quickGroup("F"), quickGroup("R")
+	if selected then select(selected) end
+
+	local function mmStr(l) return string.format("%.2f st  %.0f mm", l, l * MM) end
+
+	RunService.RenderStepped:Connect(function(dt)
+		if not selected or not root.Visible or not Main.Visible then return end
+		local P = params(selected)
+		local g = geom(P)
+		local scale = (PH - TOP - 22) / (math.max(g.maxL, 0.1) * 1.02)
+
+		if not sp or not sp.Parent then sp, sway = nil, nil
+			local w = car.Wheels:FindFirstChild(selected)
+			if w then sp, sway = w:FindFirstChild("Spring", true), w:FindFirstChild("SwayBar", true) end
+		end
+		local cur = sp and sp.CurrentLength or nil
+
+		-- static panel + data
+		updateDrawer(design, g, scale, g.free, C.accent)
+		vStiff.Text = string.format("%s kgf/mm", fmtNum(P.k, 2))
+		vDamp.Text = string.format("%s (%.0f kg/s)", fmtNum(P.c, 2), P.c * 1000)
+		vSway.Text = string.format("%s kgf/mm", fmtNum(P.sway, 2))
+		vBase.Text, vFree.Text = mmStr(g.base), mmStr(g.free)
+		vMax.Text, vMin.Text = mmStr(g.maxL), mmStr(g.minL)
+		vExt.Text = string.format("+%.0f mm", P.ext * MM)
+		vComp.Text = string.format("-%.0f mm", P.comp * MM)
+		vStroke.Text = string.format("%.0f mm", (g.maxL - g.minL) * MM)
+		vRest.Text = string.format("%.0f mm (sag %.0f)", g.rest * MM, g.sagMM)
+		vRest.TextColor3 = (g.rest <= g.minL) and C.bad or C.text
+		local kN, m = P.k * 9806.65, math.max(g.corner, 1)
+		vFreq.Text = string.format("%.2f Hz", math.sqrt(kN / m) / (2 * math.pi))
+		vZeta.Text = string.format("%.2f", (P.c * 1000) / (2 * math.sqrt(kN * m)))
+
+		-- live panel
+		local len = cur or g.rest
+		local t = math.clamp((g.maxL - len) / math.max(g.maxL - g.minL, 1e-3), 0, 1)
+		local edge = math.abs(t - 0.5) * 2
+		local color = C.good:Lerp(C.bad, edge * edge)
+		updateDrawer(live, g, scale, len, color)
+		local ny = TOP + len * scale
+		live.now.Position = UDim2.fromOffset(10, ny)
+		live.nowLabel.Position = UDim2.fromOffset(4, ny - 14)
+		live.nowLabel.Text = string.format("NOW %.0f", len * MM)
+
+		if cur then
+			if lastLen and dt > 0 then
+				local raw = (lastLen - cur) / dt
+				vel = vel + (raw - vel) * math.min(dt * 12, 1)
+			end
+			lastLen = cur
+			peakMax = peakMax and math.max(peakMax, cur) or cur
+			peakMin = peakMin and math.min(peakMin, cur) or cur
+			live.pkMax.Visible, live.pkMin.Visible = true, true
+			live.pkMax.Position = UDim2.fromOffset(134, TOP + peakMax * scale)
+			live.pkMin.Position = UDim2.fromOffset(134, TOP + peakMin * scale)
+
+			local state, scol
+			if cur >= g.maxL - 0.005 then state, scol = "FULL EXTENSION", C.bad
+			elseif cur <= g.minL + 0.005 then state, scol = "BOTTOMED OUT", C.bad
+			elseif cur < g.free then state, scol = "LOADED", C.good
+			else state, scol = "UNLOADED", C.warn end
+			vState.Text, vState.TextColor3 = state, scol
+			vNow.Text = mmStr(cur)
+			barFill.Size = UDim2.fromScale(t, 1)
+			barFill.BackgroundColor3 = color
+			vComprPct.Text = string.format("%.0f %%", t * 100)
+			vLoad.Text = string.format("%.0f kgf", P.k * (g.free - cur) * MM)
+			vVel.Text = string.format("%+.0f mm/s", vel * MM)
+			vDForce.Text = string.format("%.0f kgf", (P.c * 1000) * (vel * MM / 1000) / 9.80665)
+			vPkExt.Text = mmStr(peakMax)
+			vPkComp.Text = mmStr(peakMin)
+		else
+			live.pkMax.Visible, live.pkMin.Visible = false, false
+			vState.Text, vState.TextColor3 = "Spring not found", C.bad
+			vNow.Text = "-"
+		end
+	end)
+end
+
+--=============================================================================
+-- PAGE: PRESETS
+--=============================================================================
+buildPresets = function(root)
+	local o = 0
+	local function nx() o += 1 return o end
+	local function head(t)
+		New("TextLabel", {Size = UDim2.new(1, -8, 0, 26), BackgroundTransparency = 1, LayoutOrder = nx(), Text = "   " .. t,
+			Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.accent, TextXAlignment = Enum.TextXAlignment.Left, Parent = root})
+	end
+	local function rowFrame(h)
+		local r = New("Frame", {Size = UDim2.new(1, -8, 0, h), BackgroundColor3 = C.panel2, BorderSizePixel = 0, LayoutOrder = nx(), Parent = root})
+		corner(r, 6)
+		return r
+	end
+
+	local n = New("TextLabel", {Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.panel, BorderSizePixel = 0,
+		LayoutOrder = nx(), TextWrapped = true, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left,
+		Text = "Every change is auto-saved for \"" .. car.Name .. "\" and restored when you get back in. Last tab, window position and size are saved too. "
+			.. "Presets below are extra snapshots you can swap between. Saved data lasts until you leave the game.", Parent = root})
+	corner(n, 6)
+	New("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), Parent = n})
+
+	head("PRESET SLOTS")
+	local labels = {}
+	local function refreshSlots()
+		for i = 1, 3 do
+			local p = store.presets["slot" .. i]
+			labels[i].Text = p and ("Slot " .. i .. "   saved " .. (p.time or "")) or ("Slot " .. i .. "   empty")
+			labels[i].TextColor3 = p and C.text or C.sub
+		end
+	end
+	for i = 1, 3 do
+		local r = rowFrame(44)
+		labels[i] = New("TextLabel", {Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 260, 1, 0), BackgroundTransparency = 1, Text = "",
+			Font = Enum.Font.GothamMedium, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, Parent = r})
+		local clear = button(r, "CLEAR", 54, 26, C.panel, function()
+			store.presets["slot" .. i] = nil; saveStore(); refreshSlots()
+		end)
+		clear.AnchorPoint = Vector2.new(1, 0.5)
+		clear.Position = UDim2.new(1, -8, 0.5, 0)
+		local load = button(r, "LOAD", 54, 26, C.accent, function()
+			local p = store.presets["slot" .. i]
+			if p and type(p.values) == "table" then
+				applyValues(p.values)
+				flushRemote()
+				refreshAll()
+				saveStore()
+			end
+		end)
+		load.TextColor3 = C.bg
+		load.AnchorPoint = Vector2.new(1, 0.5)
+		load.Position = UDim2.new(1, -68, 0.5, 0)
+		local save = button(r, "SAVE", 54, 26, C.good, function()
+			store.presets["slot" .. i] = {time = os.date("%d.%m %H:%M"), values = snapshot()}
+			saveStore(); refreshSlots()
+		end)
+		save.TextColor3 = C.bg
+		save.AnchorPoint = Vector2.new(1, 0.5)
+		save.Position = UDim2.new(1, -128, 0.5, 0)
+	end
+	refreshSlots()
+
+	head("ACTIONS")
+	local r1 = rowFrame(44)
+	New("TextLabel", {Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 330, 1, 0), BackgroundTransparency = 1, Text = "Re-send all changes to Drive and server",
+		Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, Parent = r1})
+	local resend = button(r1, "RE-SEND", 80, 26, C.accent, function() pushAllLive() end)
+	resend.TextColor3 = C.bg
+	resend.AnchorPoint = Vector2.new(1, 0.5)
+	resend.Position = UDim2.new(1, -8, 0.5, 0)
+
+	local r2 = rowFrame(44)
+	New("TextLabel", {Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 330, 1, 0), BackgroundTransparency = 1, Text = "Reset every setting to the original Tune values",
+		Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, Parent = r2})
+	local armed = false
+	local reset
+	reset = button(r2, "RESET ALL", 90, 26, C.bad, function()
+		if not armed then
+			armed = true
+			reset.Text = "CONFIRM?"
+			task.delay(3, function() armed = false; reset.Text = "RESET ALL" end)
+			return
+		end
+		armed = false
+		reset.Text = "RESET ALL"
+		applyValues(store.defaults)
+		flushRemote()
+		refreshAll()
+		saveStore()
+	end)
+	reset.TextColor3 = C.bg
+	reset.AnchorPoint = Vector2.new(1, 0.5)
+	reset.Position = UDim2.new(1, -8, 0.5, 0)
+end
+
+--=============================================================================
+-- PAGE: EXPORT
+--=============================================================================
+buildExport = function(root)
+	local changedOnly = false
+	local o = 0
+	local function nx() o += 1 return o end
+
+	local bar = New("Frame", {Size = UDim2.new(1, -8, 0, 34), BackgroundTransparency = 1, LayoutOrder = nx(), Parent = root})
+	local box = New("TextBox", {Size = UDim2.new(1, -8, 0, 300), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.panel, BorderSizePixel = 0,
+		LayoutOrder = nx(), MultiLine = true, TextWrapped = true, ClearTextOnFocus = false, TextEditable = true, Font = Enum.Font.Code,
+		TextSize = 11, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", Parent = root})
+	corner(box, 6)
+	New("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), Parent = box})
+
+	local function luaValue(v)
+		local t = type(v)
+		if t == "string" then return string.format("%q", v) end
+		if t == "number" then return tostring(math.floor(v * 1e6 + 0.5) / 1e6) end
+		if t == "table" then
+			local parts = {}
+			for i = 1, #v do table.insert(parts, luaValue(v[i])) end
+			return "{" .. table.concat(parts, ", ") .. "}"
+		end
+		return tostring(v)
+	end
+
+	local function build()
+		local lines = {"-- Exported by Live Tuner V3 (" .. car.Name .. ")  " .. os.date("%Y-%m-%d %H:%M"),
+			changedOnly and "-- changed values only" or "-- all values", ""}
+		for _, cat in Categories do
+			for _, page in cat.Pages do
+				if page.Rows then
+					local out, seen = {}, {}
+					for _, d in expand(page.Rows) do
+						if d.kind ~= "sec" and d.kind ~= "note" then
+							local k = sk(d)
+							if not seen[k] and getVal(d) ~= nil then
+								seen[k] = true
+								local t = tableOf(d)
+								local cur, dv = t[d.key], store.defaults[k]
+								if not changedOnly or not deepEqual(cur, dv) then
+									table.insert(out, "Tune." .. (d.parent and (d.parent .. ".") or "") .. d.key .. " = " .. luaValue(cur)
+										.. (d.apply == "static" and "  -- static" or ""))
+								end
+							end
+						end
+					end
+					if #out > 0 then
+						table.insert(lines, "--[[" .. cat.Name .. " / " .. page.Name .. "]]")
+						for _, l in out do table.insert(lines, l) end
+						table.insert(lines, "")
+					end
+				end
+			end
+		end
+		box.Text = table.concat(lines, "\n")
+	end
+
+	local toggle = button(bar, "CHANGED ONLY: OFF", 150, 28, C.panel2, function(...) end)
+	toggle.MouseButton1Click:Connect(function()
+		changedOnly = not changedOnly
+		toggle.Text = "CHANGED ONLY: " .. (changedOnly and "ON" or "OFF")
+		toggle.BackgroundColor3 = changedOnly and C.accent or C.panel2
+		toggle.TextColor3 = changedOnly and C.bg or C.text
+		build()
+	end)
+	local refresh = button(bar, "REFRESH", 80, 28, C.panel2, build)
+	refresh.Position = UDim2.fromOffset(156, 0)
+	local pr = button(bar, "PRINT TO OUTPUT", 120, 28, C.panel2, function() print("\n" .. box.Text) end)
+	pr.Position = UDim2.fromOffset(242, 0)
+	build()
+end
+
+--=============================================================================
+-- STARTUP / SHUTDOWN
+--=============================================================================
+local startCat = Categories[1]
+for _, c in Categories do
+	if c.Name == store.ui.cat then startCat = c end
+end
+showCategory(startCat, store.ui.page)
+saveStore()
+
+-- Drive connects to LiveTuneEvent a moment after this script starts; re-send
+-- everything that differs from default once it is definitely listening.
+task.delay(1.5, pushAllLive)
+
+-- Leaving the car destroys this script. Save one last time and remove the GUI
+-- (its buttons would be dead anyway); it is rebuilt with the saved values on
+-- the next seat.
+script.Destroying:Connect(function()
+	pcall(saveStore)
+	pcall(flushRemote)
+	Gui:Destroy()
+end)
