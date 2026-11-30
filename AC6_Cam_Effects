@@ -1,0 +1,128 @@
+--[[
+   ___      _______                _
+  / _ |____/ ___/ /  ___ ____ ___ (_)__
+ / __ /___/ /__/ _ \/ _ `(_-<(_-</ (_-<
+/_/ |_|   \___/_//_/\_,_/___/___/_/___/
+					SecondLogic @ Inspare		Cam Effects V1.4 by VanillaEdge,
+												Built off of Cheds's FOV script
+]]
+
+-- Camera wobble:
+local wobbleEnabled = false
+local wobbleTriggerSpeed = 100		-- Speed to trigger (SPS)
+local wobbleAmplitude = 20			-- Intensity / magnitude of the wobble
+local wobbleFrequency = 5			-- How fast it moves back and fourth
+local wobbleDampening = 4000		-- Higher values reduce wobble's intensity
+local wobbleUpdateInterval = 0.2	-- Balance of smooth and lag
+
+-- Field of view (FOV):
+local fovEnabled = true
+local maxFOVChangeRate = 0.05		-- Max rate of how FOV changes in response to speed
+local maxSpeedForFOVChange = 250	-- Speed at which FOV change rate reaches its max.
+
+-- FOV MouseScroll:
+local fovMouseEnabled = true		-- Modified version of yet another script with missing credits
+local upperLimit = 80
+local lowerLimit = 50
+
+-- Vintage Effect:
+local vintageEnabled = false 		-- Image used isnt mine, found it in a script missing credits
+
+-----------------------------------------------------------------------------------
+
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+
+local localPlayer = Players.LocalPlayer
+local playerMouse = localPlayer:GetMouse()
+
+local camera = workspace.CurrentCamera
+local defaultFOV = camera.FieldOfView
+
+local car = script.Parent.Car.Value
+local driveSeat = car.DriveSeat
+
+local fovScrollAdjustment = 5
+local lastWobbleTime = 0
+local lastMouseAdjustmentTime = 0
+local previousSpeed = 0
+local fovAdjustmentLockDuration = 2
+local speedChangeThreshold = 10
+local lastCameraPosition = camera.CFrame.Position
+local lastLookVector = camera.CFrame.lookVector
+local targetFOV = camera.FieldOfView
+local lastFOV = defaultFOV
+
+if vintageEnabled then
+	local gui = camera:FindFirstChild("VintageScreenGui")
+	if not gui then
+		gui = Instance.new("ScreenGui")
+		gui.Name = "VintageScreenGui"
+		gui.DisplayOrder = 1000
+		gui.IgnoreGuiInset = true
+		gui.Parent = game.Players.LocalPlayer:WaitForChild("PlayerGui")
+	end
+
+	vintageEffect = Instance.new("ImageLabel")
+	vintageEffect.BackgroundTransparency = 1
+	vintageEffect.Size = UDim2.new(1, 0, 1, 0)
+	vintageEffect.Image = "rbxassetid://260155349"
+	vintageEffect.ImageTransparency = 1
+	vintageEffect.Parent = gui
+end
+
+local function adjustFovWithMouse(delta)
+	targetFOV = math.clamp(targetFOV + delta, lowerLimit, upperLimit)
+	lastMouseAdjustmentTime = tick()
+end
+
+if fovMouseEnabled then
+	playerMouse.WheelForward:Connect(function()
+		adjustFovWithMouse(-fovScrollAdjustment)
+	end)
+	playerMouse.WheelBackward:Connect(function()
+		adjustFovWithMouse(fovScrollAdjustment)
+	end)
+end
+
+local function lerp(a, b, t) -- why doesn't roblox have this built in
+	return a + (b - a) * t
+end
+
+local function updateEffects()
+	local currentTime = tick()
+	local speed = driveSeat.Velocity.Magnitude
+	local speedDifference = math.abs(speed - previousSpeed)
+	
+	if wobbleEnabled then
+		local currentTime = tick()
+		if currentTime - lastWobbleTime >= wobbleUpdateInterval then
+			lastWobbleTime = currentTime
+			local speed = driveSeat.Velocity.Magnitude
+			if speed >= wobbleTriggerSpeed then
+				local wobbleAmount = (wobbleAmplitude * math.sin(wobbleFrequency * tick())) / wobbleDampening
+				camera.CFrame = camera.CFrame * CFrame.Angles(wobbleAmount, wobbleAmount, wobbleAmount)
+			end
+		end
+	end
+
+	if fovEnabled and (currentTime - lastMouseAdjustmentTime > fovAdjustmentLockDuration or speedDifference > speedChangeThreshold) then
+		local speedBasedFOV = defaultFOV + (speed / maxSpeedForFOVChange * maxFOVChangeRate * (upperLimit - defaultFOV))
+		if speedDifference > speedChangeThreshold then
+			targetFOV = speedBasedFOV
+		end
+	end
+	
+	if vintageEnabled then
+		local speed = driveSeat.Velocity.Magnitude
+		local transparencyVal = 0.95 - (speed/300) 
+		vintageEffect.ImageTransparency = math.clamp(transparencyVal, 0.75, 0.95)
+	end
+
+	lastCameraPosition = camera.CFrame.Position
+	lastLookVector = camera.CFrame.lookVector
+	previousSpeed = speed
+	camera.FieldOfView = lerp(camera.FieldOfView, targetFOV, 0.1)
+end
+
+RunService.RenderStepped:Connect(updateEffects)
