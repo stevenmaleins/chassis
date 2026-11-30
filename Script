@@ -1,0 +1,20 @@
+local proximityPromt = script.Parent
+local seat = proximityPromt.Parent
+
+-- Make the prompt radius smaller (Default is 10, setting to 5 so you have to be close)
+proximityPromt.MaxActivationDistance = 5 
+
+-- Map to "X" on PlayStation (ButtonA in Roblox gamepad terms)
+proximityPromt.GamepadKeyCode = Enum.KeyCode.ButtonA
+
+seat:GetPropertyChangedSignal("Occupant"):Connect(function() 
+	if seat.Occupant then
+		proximityPromt.Enabled = false
+	else
+		proximityPromt.Enabled = true
+	end
+end)
+
+proximityPromt.Triggered:Connect(function(player)
+	seat:Sit(player.Character.Humanoid)
+end)
