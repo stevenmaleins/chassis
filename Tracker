@@ -1,0 +1,466 @@
+--[[
+	A-Chassis Performance Logger: Racing Edition (Motion Trigger)
+	Style: Assetto Corsa / GT7 / Forza
+	Features: Dual Tables, Persistence, Clean HUD, Auto-Start on Move
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+
+-- // PATH RESOLUTION //
+local pluginScript = script
+local pluginsFolder = pluginScript.Parent
+local tuneModule = pluginsFolder.Parent
+local interfaceGui = tuneModule:FindFirstChild("A-Chassis Interface")
+
+if not interfaceGui then warn("A-Chassis Interface not found!") return end
+
+local valuesFolder = interfaceGui:FindFirstChild("Values")
+local velocityValue = valuesFolder:FindFirstChild("Velocity")
+local car = tuneModule.Parent
+
+local KMH_SCALING = (10/12) * 1.09728
+
+-- // GLOBAL CACHE (Speichert Zeiten pro Auto) //
+if not _G.ACPerfCache then _G.ACPerfCache = {} end
+if not _G.ACPerfCache[car] then
+	_G.ACPerfCache[car] = { Runs = {} } -- Speichert alle Runs
+end
+local CarData = _G.ACPerfCache[car]
+
+-- // STYLING (Racing Game Look) //
+local THEME = {
+	Background = Color3.fromRGB(15, 15, 18), -- Tiefes Schwarz/Grau
+	Panel      = Color3.fromRGB(30, 30, 35), -- Helleres Grau für Bereiche
+	Text       = Color3.fromRGB(255, 255, 255),
+	TextDim    = Color3.fromRGB(150, 150, 150),
+	Accent     = Color3.fromRGB(255, 50, 60), -- Racing Red (für Stop/Wichtiges)
+	Highlight  = Color3.fromRGB(0, 180, 255), -- Cyan (für Start/Werte)
+	Border     = Color3.fromRGB(60, 60, 60)
+}
+
+local FONT_BOLD = Enum.Font.GothamBlack
+local FONT_REG = Enum.Font.GothamMedium
+
+-- Layout Settings
+local MAIN_SIZE = UDim2.new(0, 650, 0, 350)
+local MAIN_POS  = UDim2.new(0.5, -325, 0.5, -175)
+
+-- // STATE VARIABLES //
+local isMenuOpen = false
+local isRecording = false
+local isWaitingForStart = false -- New variable to track "Ready" state
+local startTime = 0
+local startPos = Vector3.zero
+local currentRun = {} -- Speichert die aktuellen Zeiten temporär
+
+-- // UI CONSTRUCTION //
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "RacingPerfUI"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = player.PlayerGui
+
+-- 1. Toggle Button (Kleines Icon unten links)
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "ToggleButton"
+toggleBtn.Size = UDim2.new(0, 50, 0, 50)
+toggleBtn.Position = UDim2.new(0, 20, 1, -70)
+toggleBtn.BackgroundColor3 = THEME.Background
+toggleBtn.BackgroundTransparency = 0.2
+toggleBtn.Text = "⏱"
+toggleBtn.TextSize = 25
+toggleBtn.TextColor3 = THEME.Text
+toggleBtn.Parent = screenGui
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
+Instance.new("UIStroke", toggleBtn).Color = THEME.Border
+
+-- 2. Countdown Overlay (REMOVED LOGIC, but kept object just in case you want 'GO' text later)
+local countdownLabel = Instance.new("TextLabel")
+countdownLabel.Size = UDim2.new(1,0,0,200)
+countdownLabel.Position = UDim2.new(0,0,0.4,0)
+countdownLabel.BackgroundTransparency = 1
+countdownLabel.Text = ""
+countdownLabel.TextColor3 = THEME.Text
+countdownLabel.Font = FONT_BOLD
+countdownLabel.TextSize = 100
+countdownLabel.TextStrokeTransparency = 0.5
+countdownLabel.Visible = false
+countdownLabel.ZIndex = 100
+countdownLabel.Parent = screenGui
+
+-- 3. Main Dashboard Frame
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "Dashboard"
+mainFrame.Size = MAIN_SIZE
+mainFrame.Position = MAIN_POS
+mainFrame.BackgroundColor3 = THEME.Background
+mainFrame.BackgroundTransparency = 0.1
+mainFrame.Visible = false
+mainFrame.ClipsDescendants = true
+mainFrame.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner", mainFrame)
+mainCorner.CornerRadius = UDim.new(0, 10)
+local mainStroke = Instance.new("UIStroke", mainFrame)
+mainStroke.Color = THEME.Border
+mainStroke.Thickness = 1.5
+
+-- Header
+local header = Instance.new("TextLabel")
+header.Size = UDim2.new(1, -40, 0, 40)
+header.Position = UDim2.new(0, 20, 0, 0)
+header.BackgroundTransparency = 1
+header.Text = "PERFORMANCE TELEMETRY"
+header.TextColor3 = THEME.TextDim
+header.Font = FONT_BOLD
+header.TextSize = 14
+header.TextXAlignment = Enum.TextXAlignment.Left
+header.Parent = mainFrame
+
+-- Left Side: CURRENT RUN
+local leftPanel = Instance.new("Frame")
+leftPanel.Name = "LeftPanel"
+leftPanel.Size = UDim2.new(0.5, -20, 0.7, 0)
+leftPanel.Position = UDim2.new(0, 20, 0, 50)
+leftPanel.BackgroundColor3 = THEME.Panel
+leftPanel.BackgroundTransparency = 0.5
+leftPanel.Parent = mainFrame
+Instance.new("UICorner", leftPanel).CornerRadius = UDim.new(0, 6)
+
+local leftTitle = Instance.new("TextLabel")
+leftTitle.Size = UDim2.new(1, 0, 0, 30)
+leftTitle.BackgroundTransparency = 1
+leftTitle.Text = "CURRENT RUN"
+leftTitle.TextColor3 = THEME.Highlight
+leftTitle.Font = FONT_BOLD
+leftTitle.TextSize = 12
+leftTitle.Parent = leftPanel
+
+local currentGrid = Instance.new("UIGridLayout")
+currentGrid.Parent = leftPanel
+currentGrid.CellSize = UDim2.new(0.45, 0, 0.18, 0)
+currentGrid.CellPadding = UDim2.new(0.05, 0, 0.02, 0)
+currentGrid.HorizontalAlignment = Enum.HorizontalAlignment.Center
+currentGrid.VerticalAlignment = Enum.VerticalAlignment.Center
+
+-- Padding correction for grid
+local leftPad = Instance.new("UIPadding")
+leftPad.PaddingTop = UDim.new(0, 30)
+leftPad.Parent = leftPanel
+
+-- Right Side: AVERAGE HISTORY
+local rightPanel = Instance.new("Frame")
+rightPanel.Name = "RightPanel"
+rightPanel.Size = UDim2.new(0.5, -30, 0.7, 0)
+rightPanel.Position = UDim2.new(0.5, 10, 0, 50)
+rightPanel.BackgroundColor3 = THEME.Panel
+rightPanel.BackgroundTransparency = 0.5
+rightPanel.Parent = mainFrame
+Instance.new("UICorner", rightPanel).CornerRadius = UDim.new(0, 6)
+
+local rightTitle = Instance.new("TextLabel")
+rightTitle.Size = UDim2.new(1, 0, 0, 30)
+rightTitle.BackgroundTransparency = 1
+rightTitle.Text = "AVERAGE HISTORY"
+rightTitle.TextColor3 = THEME.Text
+rightTitle.Font = FONT_BOLD
+rightTitle.TextSize = 12
+rightTitle.Parent = rightPanel
+
+local historyScroll = Instance.new("ScrollingFrame")
+historyScroll.Size = UDim2.new(1, -10, 0.85, 0)
+historyScroll.Position = UDim2.new(0, 5, 0, 30)
+historyScroll.BackgroundTransparency = 1
+historyScroll.BorderSizePixel = 0
+historyScroll.ScrollBarThickness = 4
+historyScroll.ScrollBarImageColor3 = THEME.Highlight
+historyScroll.Parent = rightPanel
+
+local historyLayout = Instance.new("UIListLayout")
+historyLayout.Parent = historyScroll
+historyLayout.Padding = UDim.new(0, 4)
+
+-- Button (Bottom Area)
+local actionBtn = Instance.new("TextButton")
+actionBtn.Name = "ActionBtn"
+actionBtn.Size = UDim2.new(1, -40, 0, 45)
+actionBtn.Position = UDim2.new(0, 20, 1, -60)
+actionBtn.BackgroundColor3 = THEME.Highlight
+actionBtn.Text = "START TIMING"
+actionBtn.Font = FONT_BOLD
+actionBtn.TextColor3 = Color3.new(0,0,0) -- Black text on bright button
+actionBtn.TextSize = 18
+actionBtn.Parent = mainFrame
+Instance.new("UICorner", actionBtn).CornerRadius = UDim.new(0, 6)
+
+-- 4. Compact HUD (Top Right Corner)
+local hudFrame = Instance.new("Frame")
+hudFrame.Name = "HUD"
+hudFrame.Size = UDim2.new(0, 220, 0, 80)
+hudFrame.Position = UDim2.new(1, -240, 0, 50)
+hudFrame.BackgroundColor3 = THEME.Background
+hudFrame.BackgroundTransparency = 0.3
+hudFrame.Visible = false -- Hidden by default
+hudFrame.Parent = screenGui
+Instance.new("UICorner", hudFrame).CornerRadius = UDim.new(0, 6)
+Instance.new("UIStroke", hudFrame).Color = THEME.Accent
+
+local hudTime = Instance.new("TextLabel")
+hudTime.Size = UDim2.new(1, -20, 0.5, 0)
+hudTime.Position = UDim2.new(0, 10, 0, 5)
+hudTime.BackgroundTransparency = 1
+hudTime.Text = "0.00 s"
+hudTime.TextColor3 = THEME.Highlight
+hudTime.Font = FONT_BOLD
+hudTime.TextSize = 28
+hudTime.TextXAlignment = Enum.TextXAlignment.Right
+hudTime.Parent = hudFrame
+
+local hudSpeed = Instance.new("TextLabel")
+hudSpeed.Size = UDim2.new(1, -20, 0.4, 0)
+hudSpeed.Position = UDim2.new(0, 10, 0.5, 0)
+hudSpeed.BackgroundTransparency = 1
+hudSpeed.Text = "0 KMH"
+hudSpeed.TextColor3 = THEME.Text
+hudSpeed.Font = FONT_REG
+hudSpeed.TextSize = 18
+hudSpeed.TextXAlignment = Enum.TextXAlignment.Right
+hudSpeed.Parent = hudFrame
+
+-- STOP Button in HUD
+local hudStopBtn = Instance.new("TextButton")
+hudStopBtn.Size = UDim2.new(0, 60, 0, 30)
+hudStopBtn.Position = UDim2.new(0, 10, 0.5, -15) -- Left side of HUD
+hudStopBtn.BackgroundColor3 = THEME.Accent
+hudStopBtn.Text = "STOP"
+hudStopBtn.Font = FONT_BOLD
+hudStopBtn.TextColor3 = THEME.Text
+hudStopBtn.TextSize = 12
+hudStopBtn.Parent = hudFrame
+Instance.new("UICorner", hudStopBtn).CornerRadius = UDim.new(0, 4)
+
+-- // HELPER FUNCTIONS //
+
+local statKeys = {"0-100", "100-200", "0-200", "200-300", "0-300", "1/4 Mile", "1/2 Mile"}
+local currentLabels = {}
+
+-- Create "Current Run" cells
+for _, key in ipairs(statKeys) do
+	local cell = Instance.new("Frame")
+	cell.BackgroundColor3 = Color3.new(0,0,0)
+	cell.BackgroundTransparency = 0.6
+	cell.Parent = leftPanel
+	Instance.new("UICorner", cell).CornerRadius = UDim.new(0, 4)
+
+	local kLbl = Instance.new("TextLabel")
+	kLbl.Size = UDim2.new(1,0,0.4,0)
+	kLbl.BackgroundTransparency = 1
+	kLbl.Text = key
+	kLbl.TextColor3 = THEME.TextDim
+	kLbl.Font = FONT_REG
+	kLbl.TextSize = 10
+	kLbl.Parent = cell
+
+	local vLbl = Instance.new("TextLabel")
+	vLbl.Size = UDim2.new(1,0,0.6,0)
+	vLbl.Position = UDim2.new(0,0,0.4,0)
+	vLbl.BackgroundTransparency = 1
+	vLbl.Text = "--"
+	vLbl.TextColor3 = THEME.Text
+	vLbl.Font = FONT_BOLD
+	vLbl.TextSize = 14
+	vLbl.Parent = cell
+
+	currentLabels[key] = vLbl
+end
+
+local function updateHistoryUI()
+	-- Clear list
+	for _, child in pairs(historyScroll:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
+	end
+
+	-- Calculate Averages
+	local sums = {}
+	local counts = {}
+
+	for _, run in ipairs(CarData.Runs) do
+		for k, v in pairs(run) do
+			if not sums[k] then sums[k] = 0 counts[k] = 0 end
+			sums[k] = sums[k] + v
+			counts[k] = counts[k] + 1
+		end
+	end
+
+	-- Create Rows
+	for _, key in ipairs(statKeys) do
+		local valText = "--"
+		if sums[key] and counts[key] > 0 then
+			valText = string.format("%.2f s", sums[key] / counts[key])
+		end
+
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 30)
+		row.BackgroundTransparency = 1
+		row.Parent = historyScroll
+
+		local kText = Instance.new("TextLabel")
+		kText.Size = UDim2.new(0.5, 0, 1, 0)
+		kText.BackgroundTransparency = 1
+		kText.Text = key
+		kText.TextColor3 = THEME.TextDim
+		kText.Font = FONT_REG
+		kText.TextXAlignment = Enum.TextXAlignment.Left
+		kText.TextSize = 12
+		kText.Parent = row
+
+		local vText = Instance.new("TextLabel")
+		vText.Size = UDim2.new(0.5, 0, 1, 0)
+		vText.Position = UDim2.new(0.5, 0, 0, 0)
+		vText.BackgroundTransparency = 1
+		vText.Text = valText
+		vText.TextColor3 = THEME.Text
+		vText.Font = FONT_BOLD
+		vText.TextXAlignment = Enum.TextXAlignment.Right
+		vText.TextSize = 12
+		vText.Parent = row
+
+		-- Unterer Strich (Separator)
+		local sep = Instance.new("Frame")
+		sep.Size = UDim2.new(1,0,0,1)
+		sep.Position = UDim2.new(0,0,1,0)
+		sep.BackgroundColor3 = Color3.new(1,1,1)
+		sep.BackgroundTransparency = 0.9
+		sep.BorderSizePixel = 0
+		sep.Parent = row
+	end
+end
+
+-- // CORE LOGIC //
+
+local function stopRun()
+	isRecording = false
+	isWaitingForStart = false -- Ensure waiting state is also cancelled
+
+	-- Only save if we actually recorded something useful
+	if next(currentRun) ~= nil then
+		table.insert(CarData.Runs, currentRun)
+		updateHistoryUI()
+	end
+
+	-- UI Switch: Hide HUD, Show Dashboard
+	hudFrame.Visible = false
+	mainFrame.Visible = true
+	isMenuOpen = true
+
+	-- Reset Button Text
+	actionBtn.Text = "START TIMING"
+	actionBtn.BackgroundColor3 = THEME.Highlight
+end
+
+local function startSequence()
+	if isRecording or isWaitingForStart then return end
+
+	-- 1. Close Menu Immediately
+	mainFrame.Visible = false
+	isMenuOpen = false
+
+	-- 2. Reset Data
+	currentRun = {} 
+	for _, lbl in pairs(currentLabels) do lbl.Text = "--" end
+	hudTime.Text = "READY" -- Visual feedback that it's armed
+	hudSpeed.Text = "0 KMH"
+
+	-- 3. Show HUD immediately
+	hudFrame.Visible = true
+
+	-- 4. Set State to "Waiting for Movement"
+	isWaitingForStart = true
+	isRecording = false
+end
+
+-- // INPUT HANDLING //
+
+toggleBtn.MouseButton1Click:Connect(function()
+	isMenuOpen = not isMenuOpen
+	mainFrame.Visible = isMenuOpen
+	if isMenuOpen then updateHistoryUI() end
+end)
+
+actionBtn.MouseButton1Click:Connect(startSequence)
+hudStopBtn.MouseButton1Click:Connect(stopRun)
+
+-- // MEASUREMENT LOOP //
+
+RunService.RenderStepped:Connect(function()
+	-- Always calculate speed for display or checking
+	local rawSpeed = velocityValue.Value.Magnitude
+	local speed = rawSpeed * KMH_SCALING
+
+	-- CHECK: Are we waiting for the car to move?
+	if isWaitingForStart then
+		hudSpeed.Text = string.format("%d KMH", math.floor(speed))
+
+		if speed > 2.0 then
+			-- Car has moved past 2 KM/H! GO!
+			isWaitingForStart = false
+			isRecording = true
+			startTime = tick()
+			startPos = velocityValue.Value -- Set start position exactly now
+
+			-- Optional: Flash HUD or play sound here
+			hudTime.Text = "0.00 s"
+		end
+		return -- Exit here, don't record times yet
+	end
+
+	-- If not recording, do nothing
+	if not isRecording then return end
+
+	local now = tick()
+	local elapsed = now - startTime
+	local dist = (velocityValue.Value - startPos).Magnitude
+
+	-- Update HUD
+	hudTime.Text = string.format("%.2f s", elapsed)
+	hudSpeed.Text = string.format("%d KMH", math.floor(speed))
+
+	-- Logic Helper
+	local function record(key, condition)
+		if not currentRun[key] and condition then
+			currentRun[key] = elapsed
+			if currentLabels[key] then
+				currentLabels[key].Text = string.format("%.2f s", elapsed)
+			end
+		end
+	end
+
+	-- Speed Thresholds
+	record("0-100", speed >= 100)
+	record("0-200", speed >= 200)
+	record("0-300", speed >= 300)
+
+	-- Split Times
+	if currentRun["0-100"] and not currentRun["100-200"] and speed >= 200 then
+		local split = elapsed - currentRun["0-100"]
+		currentRun["100-200"] = split
+		currentLabels["100-200"].Text = string.format("%.2f s", split)
+	end
+
+	if currentRun["0-200"] and not currentRun["200-300"] and speed >= 300 then
+		local split = elapsed - currentRun["0-200"]
+		currentRun["200-300"] = split
+		currentLabels["200-300"].Text = string.format("%.2f s", split)
+	end
+
+	-- Distance Thresholds
+	record("1/4 Mile", dist >= 402.336)
+	record("1/2 Mile", dist >= 804.672)
+end)
+
+-- Initial UI Setup
+updateHistoryUI()
